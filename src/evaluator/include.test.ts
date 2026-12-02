@@ -5,7 +5,9 @@ import {
   FailError,
   FuncNotFoundError,
   include,
+  includeFragments,
   marked,
+  sprigDicts,
   sprigFlow,
   sprigLists,
   sprigMath,
@@ -265,6 +267,182 @@ describe("include", () => {
       });
       const e = thrown(() => engine.parse(src).evaluate({})) as EvalError;
       expect(e.cause).toBeInstanceOf(TypeMismatchError);
+    });
+  });
+
+  describe("includeFragments", () => {
+    interface Frag {
+      readonly text: string;
+      readonly style?: string;
+    }
+    const isFrag = (v: unknown): v is Frag => typeof v === "object" && v !== null && "text" in v;
+    const config = {
+      fromString: (text: string): Frag => ({ text }),
+      toString: (frag: Frag) => frag.text,
+      isT: isFrag,
+    };
+    const PULSE = Symbol("pulse");
+
+    it("replays mixed literal, styled, and linked fragments by identity and order", () => {
+      const actions = new WeakMap<object, { readonly href: string }>();
+      const bold: Frag = { text: "Bash", style: "bold" };
+      const linked: Frag = { text: "Docs", style: "underline" };
+      actions.set(linked, { href: "https://example.org/docs" });
+      const engine = createEngine<Frag>({
+        ...config,
+        funcs: { include: includeFragments },
+      });
+      const scope = { bold, linked };
+      const body = '{{ define "item" }}before {{ .bold }} mid {{ .linked }} after{{ end }}';
+      const direct = engine.parse(`${body}{{ template "item" . }}`).evaluate(scope);
+      const captured = engine
+        .parse(`${body}{{ $item := include "item" . }}{{ with $item }}{{ . }}{{ end }}`)
+        .evaluate(scope);
+
+      expect(captured).toEqual(direct);
+      expect(captured).toHaveLength(5);
+      expect(captured[0]).toEqual({ text: "before " });
+      expect(captured[1]).toBe(bold);
+      expect(captured[2]).toEqual({ text: " mid " });
+      expect(captured[3]).toBe(linked);
+      expect(actions.get(captured[3] as object)).toEqual({ href: "https://example.org/docs" });
+      expect(captured[4]).toEqual({ text: " after" });
+    });
+
+    it("uses visible text for empty and present if/with decisions, including empty-label objects", () => {
+      const emptyLabel: Frag = { text: "", style: "italic" };
+      const engine = createEngine<Frag>({
+        ...config,
+        funcs: {
+          emptyLabel: {
+            fn: () => emptyLabel,
+            argTypes: [],
+            arity: { kind: "exact" },
+            returnType: "T",
+          },
+          include: includeFragments,
+        },
+      });
+      const src =
+        '{{ define "empty" }}{{ end }}{{ define "blank" }}{{ emptyLabel }}{{ end }}{{ define "present" }}{{ emptyLabel }}x{{ end }}' +
+        '{{ $empty := include "empty" . }}{{ $blank := include "blank" . }}{{ $present := include "present" . }}' +
+        "{{ if $empty }}bad{{ else }}empty-if{{ end }}|" +
+        "{{ with $empty }}bad{{ else }}empty-with{{ end }}|" +
+        "{{ if $blank }}bad{{ else }}blank-if{{ end }}|" +
+        "{{ with $blank }}bad{{ else }}blank-with{{ end }}|" +
+        "{{ if $present }}present-if{{ else }}bad{{ end }}|" +
+        "{{ with $present }}{{ . }}{{ else }}bad{{ end }}";
+      const out = engine.parse(src).evaluate({});
+      expect(out.map((frag) => frag.text).join("")).toBe(
+        "empty-if|empty-with|blank-if|blank-with|present-if|x",
+      );
+    });
+
+    it("carries aggregate body provenance to decisions and every replay emission", () => {
+      const decisions: ReadonlySet<unknown>[] = [];
+      const emissions: { value: Frag; marks: ReadonlySet<unknown> }[] = [];
+      const pulse = {
+        fn: () => marked(true, PULSE),
+        argTypes: [],
+        arity: { kind: "exact" } as const,
+      };
+      createEngine<Frag>({
+        ...config,
+        funcs: {
+          pulse,
+          include: includeFragments,
+        },
+        decided: (marks) => decisions.push(marks),
+        emitted: (value, marks) => {
+          emissions.push({ value, marks });
+          return value;
+        },
+      })
+        .parse(
+          '{{ define "body" }}{{ if pulse }}{{ end }}a{{ end }}{{ $x := include "body" . }}{{ if $x }}{{ $x }}{{ end }}{{ with $x }}{{ . }}{{ end }}',
+        )
+        .evaluate({});
+
+      expect(decisions).toHaveLength(3);
+      expect(decisions.every((marks) => marks.has(PULSE))).toBe(true);
+      expect(emissions).toHaveLength(2);
+      expect(emissions.every(({ marks }) => marks.has(PULSE))).toBe(true);
+    });
+
+    it("replays nested and repeated captures in order and invokes each body once", () => {
+      let calls = 0;
+      const engine = createEngine<Frag>({
+        ...config,
+        funcs: {
+          bump: {
+            fn: () => {
+              calls++;
+              return { text: "!" };
+            },
+            argTypes: [],
+            arity: { kind: "exact" },
+            returnType: "T",
+          },
+          include: includeFragments,
+        },
+      });
+      const src =
+        '{{ define "inner" }}i{{ bump }}{{ end }}{{ define "outer" }}o{{ include "inner" . }}z{{ end }}' +
+        '{{ $saved := include "outer" . }}{{ $saved }}|{{ $saved }}';
+      const out = engine.parse(src).evaluate({});
+      expect(out.map((frag) => frag.text).join("")).toBe("oi!z|oi!z");
+      expect(calls).toBe(1);
+    });
+
+    it("requires explicit string conversion, while strict upper rejects rich T", () => {
+      const original: Frag = { text: "bash", style: "bold" };
+      const engine = createEngine<Frag>({
+        ...config,
+        funcs: { ...sprigStrings(), include: includeFragments },
+      });
+      const body = '{{ define "item" }}{{ . }}{{ end }}';
+      expect(
+        engine
+          .parse(`${body}{{ include "item" . | toString | upper }}`)
+          .evaluate(original)
+          .map((frag) => frag.text)
+          .join(""),
+      ).toBe("BASH");
+      expect(() =>
+        engine.parse(`${body}{{ include "item" . | upper }}`).evaluate(original),
+      ).toThrow(TypeMismatchError);
+    });
+
+    it("replays a stored capture only in its producing engine", () => {
+      const producer = createEngine<Frag>({
+        ...config,
+        funcs: { ...sprigDicts(), include: includeFragments },
+      });
+      const data = {};
+      producer
+        .parse('{{ define "x" }}label{{ end }}{{ $_ := set . "saved" (include "x" .) }}')
+        .evaluate(data);
+      expect(producer.parse("{{ .saved }}").evaluate(data)).toEqual([{ text: "label" }]);
+      const other = createEngine<string>({ fromString: (s) => s });
+      expect(() => other.parse("{{ .saved }}").evaluate(data)).toThrow("different engine");
+      expect(other.parse("{{ .saved | toString }}").evaluate(data)).toEqual(["label"]);
+    });
+
+    it("does not run the emission hook while binding the captured output", () => {
+      let emitted = 0;
+      const engine = createEngine<Frag>({
+        ...config,
+        funcs: { include: includeFragments },
+        emitted: (value) => {
+          emitted++;
+          return value;
+        },
+      });
+      const out = engine
+        .parse('{{ define "x" }}captured{{ end }}{{ $x := include "x" . }}{{ $x }}')
+        .evaluate({});
+      expect(out.map((frag) => frag.text).join("")).toBe("captured");
+      expect(emitted).toBe(1);
     });
   });
 });

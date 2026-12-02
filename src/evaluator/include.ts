@@ -33,7 +33,32 @@ export const include: TemplateFunc = {
   returnType: "string",
 };
 
-/** True iff `fn` is `include`, under whatever name or copy it was registered. */
-export function isInclude(fn: TemplateFunc): boolean {
-  return fn.fn === render;
+const renderFragments = (): never => {
+  throw new Error("includeFragments was called outside the evaluator's dispatch");
+};
+
+/** Capture a define for replay as its original output fragments. */
+export const includeFragments: TemplateFunc = {
+  ...include,
+  fn: renderFragments,
+  returnType: "value",
+};
+
+export function includeKind(fn: TemplateFunc): "text" | "fragments" | undefined {
+  if (fn.fn === render) return "text";
+  if (fn.fn === renderFragments) return "fragments";
+  return undefined;
+}
+
+/** A capture's visible label is its Stringer view and determines its truth. */
+export class CapturedText {
+  readonly #text: string;
+
+  constructor(text: string) {
+    this.#text = text;
+  }
+
+  toString(): string {
+    return this.#text;
+  }
 }

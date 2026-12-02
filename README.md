@@ -313,6 +313,27 @@ It behaves as Helm's `include` does, and the conformance corpus checks it agains
 - With a non-string `T`, the body's fragments are flattened through the engine's `toString` and the result is one string. An engine with a non-string `T` and no `toString` fails loudly the first time `include` runs.
 - Provenance carries through: every mark the body read, including those of a decision whose arm emitted nothing, and every mark on the data argument, reach the emission that uses the result.
 
+### Capturing rich output
+
+A host that renders links, styled text, or actions can register `includeFragments` under the template name `include`. Keep the engine’s usual `fromString`, `toString`, and `isT` configuration.
+
+```ts
+import { includeFragments } from "@promptctl/go-template-js";
+
+const extraFuncs = { include: includeFragments }; // merge into the engine’s funcs
+```
+
+```gotemplate
+{{ define "item" }}Tool: {{ link .url .label }}{{ end }}
+{{ $item := include "item" . }}{{ with $item }}{{ . }}{{ end }}
+```
+
+The define runs once. Emitting the captured value replays each original fragment in order, including its identity, so styles, link targets, and host-owned action data stay on their original runs. Binding a capture defers the host’s `emitted` hook until replay. Each replayed fragment and each decision that reads the capture receives the dependencies of the captured output.
+
+At capture time the engine also takes a snapshot of the visible text using its configured `toString` on each fragment. An empty snapshot takes the empty branch of `if` and `with`, even when the body produced a styled fragment with a zero-length label. Whitespace counts as text. To use a string-only function such as `upper`, write `{{ $item | toString | upper }}`. That pipeline emits plain text. Passing the capture directly to a strict string slot raises `TypeMismatchError`.
+
+A capture can be replayed by the engine that produced it. To pass its label to a different engine, convert it to a string. Hosts that also use Helm string pipelines can expose both registrations, for example `funcs: { include, includeFragments }`.
+
 ### Rendering a define by name
 
 `template.evaluateDefine(name, scope)` renders one define from a parsed template, as Go's `ExecuteTemplate` does. `scope` is the define's `.` and `$`. Inherited defines can be rendered too. The result is the same `T[]` that `evaluate` returns, and it goes through the same `emitted` and `decided` hooks:
@@ -384,7 +405,7 @@ The package exports exactly the following from `"@promptctl/go-template-js"` —
 
 - Engine: `createEngine`, `Engine`, `Template`, `EngineConfig`, `FuncMap`, `TemplateFunc`, `ArgType`, `Arity`, `MissingKeyOption`, `Delims`.
 - Provenance: `marked`, `unmarked`, `Marked`.
-- Sub-templates: `include`.
+- Sub-templates: `include`, `includeFragments`.
 - Errors: `TemplateError`, `ParseError`, `EvalError`, `FuncNotFoundError`, `ArgCountError`, `ArgCount`, `TypeMismatchError`, `MissingFieldError`, `FailError`, `ErrorKind`.
 - Sprig categories: `sprigDefaults`, `sprigStrings`, `sprigMath`, `sprigLists`, `sprigDicts`, `sprigRegex`, `sprigTypes`, `sprigConversions`, `sprigSemver`, `sprigFlow`, `sprigRandom`, `sprigHash`, `sprigDatetime`.
 
