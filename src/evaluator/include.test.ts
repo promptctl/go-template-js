@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createEngine,
   EvalError,
@@ -413,7 +413,7 @@ describe("include", () => {
       ).toThrow(TypeMismatchError);
     });
 
-    it("replays a stored capture only in its producing engine", () => {
+    it("recognizes a stored capture across package copies and replays it only in its producing engine", async () => {
       const producer = createEngine<Frag>({
         ...config,
         funcs: { ...sprigDicts(), include: includeFragments },
@@ -423,7 +423,11 @@ describe("include", () => {
         .parse('{{ define "x" }}label{{ end }}{{ $_ := set . "saved" (include "x" .) }}')
         .evaluate(data);
       expect(producer.parse("{{ .saved }}").evaluate(data)).toEqual([{ text: "label" }]);
-      const other = createEngine<string>({ fromString: (s) => s });
+      vi.resetModules();
+      const secondCopy = await import("../index.js");
+      expect(secondCopy.Engine).not.toBe(producer.constructor);
+      const other = secondCopy.createEngine<string>({ fromString: (s) => s });
+      expect(other.parse("{{ if .saved }}present{{ end }}").evaluate(data)).toEqual(["present"]);
       expect(() => other.parse("{{ .saved }}").evaluate(data)).toThrow("different engine");
       expect(other.parse("{{ .saved | toString }}").evaluate(data)).toEqual(["label"]);
     });

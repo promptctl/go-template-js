@@ -50,6 +50,16 @@ export function includeKind(fn: TemplateFunc): "text" | "fragments" | undefined 
   return undefined;
 }
 
+// [LAW:single-enforcer] A host may load two copies of this package. Both
+// must recognize a capture before asking their own fragment predicate.
+const captureText = Symbol.for("@promptctl/go-template-js/captureText");
+
+export function isCapturedText(value: unknown): value is CapturedText {
+  if (typeof value !== "object" || value === null) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype !== null && Object.hasOwn(prototype, captureText);
+}
+
 /** A capture's visible label is its Stringer view and determines its truth. */
 export class CapturedText {
   readonly #text: string;
@@ -58,7 +68,11 @@ export class CapturedText {
     this.#text = text;
   }
 
-  toString(): string {
+  get [captureText](): string {
     return this.#text;
+  }
+
+  toString(): string {
+    return this[captureText];
   }
 }

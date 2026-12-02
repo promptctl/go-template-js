@@ -55,7 +55,7 @@ import {
   typeNameOf,
   UnprintableError,
 } from "./builtins.js";
-import { CapturedText, includeKind } from "./include.js";
+import { CapturedText, includeKind, isCapturedText } from "./include.js";
 import { isLazy } from "./lazy.js";
 import { Marked, type Marks, NO_MARKS, readCarrier, unionMarks } from "./marks.js";
 import {
@@ -1029,7 +1029,7 @@ export class Engine<T> {
     // mistake can be detected.
     this.delims = validateDelims(config.delims);
     const isT = config.isT ?? DEFAULT_IS_T;
-    this.isT = (value) => !(value instanceof CapturedText) && isT(value);
+    this.isT = (value) => !isCapturedText(value) && isT(value);
     this.emitted = config.emitted ?? ((value) => value);
     this.decided = config.decided ?? (() => {});
     // [LAW:single-enforcer] Built-ins live in one registry; consumer
@@ -1772,7 +1772,7 @@ export class Engine<T> {
   // -------------------------------------------------------------------
 
   private emitValue(value: unknown, pos: Pos, ctx: EvalContext<T>, marks: Marks): void {
-    if (value instanceof CapturedText) {
+    if (isCapturedText(value)) {
       const fragments = this.captures.get(value);
       if (!fragments) {
         throw new EvalError("cannot emit fragments captured by a different engine", pos, {
