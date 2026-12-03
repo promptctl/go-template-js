@@ -545,6 +545,8 @@ export interface OutputComposition<T> {
    * produces empty output. Nested composition must preserve the same content
    * and range metadata as composing all the fragments at once.
    * Strings default to exact concatenation. Supply this for rich output.
+   * For primitive output, the engine's ordinary text lift must round-trip
+   * a composed value when it is emitted again.
    */
   readonly concat: (parts: readonly T[]) => T;
 }
@@ -576,9 +578,8 @@ interface EngineConfigFields<T> extends Partial<OutputComposition<T>> {
    * what this says.
    *
    * [LAW:single-enforcer] The one predicate for what is a T. At the output
-   * stream a configured composer can produce any T, including a primitive.
-   * Without a composer, strings, numbers, booleans and nil follow the
-   * engine's ordinary text conversion before this predicate is consulted.
+   * stream a string, number, boolean or nil is lifted through `fromString`
+   * before it is asked, so it decides only for structured values.
    * Default: a string — the T the default `fromString`/`toString` pair
    * supports — so a plain object prints `map[k:v …]` as Go's `%v` does.
    * Required by the type whenever T is not a string, e.g.
@@ -994,7 +995,6 @@ export class Engine<T> {
   // function that downstream func bodies will re-use to flatten.
   private readonly toString: (value: unknown) => string;
   private readonly isT: IsT;
-  private readonly hasComposer: boolean;
   private readonly concat: (parts: readonly T[]) => T;
   private readonly truthy: (value: unknown) => boolean;
   private readonly funcs: FuncMap;
@@ -1040,7 +1040,6 @@ export class Engine<T> {
     this.delims = validateDelims(config.delims);
     const isOutput = config.isT ?? ((v: unknown): v is T => DEFAULT_IS_T(v));
     this.isT = isOutput;
-    this.hasComposer = config.concat !== undefined;
     this.concat =
       config.concat ??
       ((parts) => {
@@ -1053,7 +1052,10 @@ export class Engine<T> {
         throw new Error("include with non-string output requires EngineConfig.concat");
       });
     this.truthy = config.concat
-      ? (value) => (isOutput(value) ? this.toString(value).length !== 0 : isTruthy(value))
+      ? (value) =>
+          typeof value !== "string" && isOutput(value)
+            ? this.toString(value).length !== 0
+            : isTruthy(value)
       : isTruthy;
     this.emitted = config.emitted ?? ((value) => value);
     this.decided = config.decided ?? (() => {});
@@ -1610,16 +1612,7 @@ export class Engine<T> {
     reads: Set<unknown>,
   ): unknown {
     try {
-      enforceArgTypes(
-        name,
-        fn,
-        args,
-        pos,
-        ctx.source,
-        this.toString,
-        (text) => this.lift(text, pos, ctx.source),
-        this.isT,
-      );
+      enforceArgTypes(name, fn, args, pos, ctx.source, this.toString, this.fromString, this.isT);
     } catch (e) {
       // The gate's own errors are positioned already; a failure it meets
       // while probing (a cyclic structure) is reported at the call as Go
@@ -1794,9 +1787,6 @@ export class Engine<T> {
 
   // The fragment an action's value becomes on the output stream.
   private lift(value: unknown, pos: Pos, source: string | undefined): T {
-    // A native composer may return a primitive T. Re-lifting it here or
-    // at a liftable argument would apply the host conversion twice.
-    if (this.hasComposer && this.isT(value)) return value as T;
     // Matches Go's text/template, which prints `<no value>` for a nil
     // pipeline rather than skipping the emit.
     if (value === null || value === undefined) return this.fromString("<no value>");

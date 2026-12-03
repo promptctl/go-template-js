@@ -283,9 +283,35 @@ describe("include", () => {
       expect(template.evaluate({})).toEqual([""]);
     });
 
-    it("passes native primitive output through nested captures and liftable slots", () => {
+    it("uses the same string conversion for raw inputs with or without a composer", () => {
+      for (const config of [{}, { concat: (parts: readonly string[]) => parts.join("") }]) {
+        const engine = createEngine<string>({
+          ...config,
+          fromString: (text) => `[${text}]`,
+          funcs: {
+            include,
+            inspect: {
+              fn: (text: string) => text === "[raw]",
+              argTypes: ["liftable"],
+              arity: { kind: "exact" },
+            },
+            captured: {
+              fn: (text: string) => text === "[raw]",
+              argTypes: ["T"],
+              arity: { kind: "exact" },
+            },
+          },
+        });
+        const template = engine.parse(
+          '{{ define "item" }}{{ . }}{{ end }}{{ . }}{{ inspect . }}{{ include "item" . | captured }}',
+        );
+        expect(template.evaluate("raw")).toEqual(["[raw]", "[true]", "[true]"]);
+      }
+    });
+
+    it("round-trips normalized primitive output through nested captures and liftable slots", () => {
       const engine = createEngine<string>({
-        fromString: (text) => `[${text}]`,
+        fromString: (text) => text.toUpperCase(),
         concat: (parts) => parts.join(""),
         funcs: {
           include,
@@ -296,7 +322,21 @@ describe("include", () => {
         '{{ define "item" }}a{{ end }}{{ define "nested" }}{{ include "item" . | identity }}{{ end }}' +
           '{{ $value := include "nested" . }}{{ $value }}',
       );
-      expect(template.evaluate({})).toEqual(["[a]"]);
+      expect(template.evaluate({})).toEqual(["A"]);
+    });
+
+    it("tests a native string by its own length with an explicit composer", () => {
+      const engine = createEngine<string>({
+        fromString: (text) => text,
+        concat: (parts) => parts.join(""),
+        toString: (text) => JSON.stringify(text),
+        funcs: { include },
+      });
+      const template = engine.parse(
+        '{{ define "x" }}{{ . }}{{ end }}{{ with include "x" . }}{{ . }}{{ else }}empty{{ end }}',
+      );
+      expect(template.evaluate("")).toEqual(["empty"]);
+      expect(template.evaluate("x")).toEqual(["x"]);
     });
 
     it.each([
