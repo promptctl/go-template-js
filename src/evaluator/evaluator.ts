@@ -68,7 +68,7 @@ import {
   rootScope,
   type Scope,
 } from "./scope.js";
-import { isTruthy } from "./truthy.js";
+import { bindTruth, isTruthy } from "./truthy.js";
 
 // ---------------------------------------------------------------------------
 // Public API.
@@ -539,7 +539,17 @@ function validateArgSpecs(funcs: FuncMap): FuncMap {
 export type EngineConfig<T> = EngineConfigFields<T> &
   ([T] extends [string] ? unknown : { readonly isT: (value: unknown) => value is T });
 
-interface EngineConfigFields<T> {
+export interface OutputComposition<T> {
+  /**
+   * Compose a define's ordered output into one T for `include`. Empty input
+   * produces empty output. Nested composition must preserve the same content
+   * and range metadata as composing all the fragments at once.
+   * Strings default to exact concatenation. Supply this for rich output.
+   */
+  readonly concat: (parts: readonly T[]) => T;
+}
+
+interface EngineConfigFields<T> extends Partial<OutputComposition<T>> {
   /** Convert a text literal (or string-returning function result) into T. */
   readonly fromString: (s: string) => T;
   /**
@@ -566,8 +576,9 @@ interface EngineConfigFields<T> {
    * what this says.
    *
    * [LAW:single-enforcer] The one predicate for what is a T. At the output
-   * stream a string, number, boolean or nil is lifted through `fromString`
-   * before it is asked, so it decides only for structured values.
+   * stream a configured composer can produce any T, including a primitive.
+   * Without a composer, strings, numbers, booleans and nil follow the
+   * engine's ordinary text conversion before this predicate is consulted.
    * Default: a string — the T the default `fromString`/`toString` pair
    * supports — so a plain object prints `map[k:v …]` as Go's `%v` does.
    * Required by the type whenever T is not a string, e.g.
@@ -652,8 +663,7 @@ interface Arms {
 interface EvalContext<T> {
   // Where a fragment goes once produced. The root evaluation's sink
   // pushes through `emitted` onto the output; `include`'s sink captures
-  // the fragment instead, because a captured fragment never reaches the
-  // output — the string it becomes does.
+  // the fragment for composition. A later action can emit the composed T.
   readonly emit: (value: T, marks: Marks) => void;
   // Where a decision's marks go. The root's sink is the engine's `decided`;
   // `include`'s also joins them to its result, which hangs on every
@@ -984,6 +994,9 @@ export class Engine<T> {
   // function that downstream func bodies will re-use to flatten.
   private readonly toString: (value: unknown) => string;
   private readonly isT: IsT;
+  private readonly hasComposer: boolean;
+  private readonly concat: (parts: readonly T[]) => T;
+  private readonly truthy: (value: unknown) => boolean;
   private readonly funcs: FuncMap;
   // [LAW:single-enforcer] One field, consulted only at `resolveFieldChain`.
   // [LAW:one-source-of-truth] Default is `"default"` so the engine
@@ -1025,7 +1038,23 @@ export class Engine<T> {
     // tokenization at parse time. Fail loud at the only place the
     // mistake can be detected.
     this.delims = validateDelims(config.delims);
-    this.isT = config.isT ?? DEFAULT_IS_T;
+    const isOutput = config.isT ?? ((v: unknown): v is T => DEFAULT_IS_T(v));
+    this.isT = isOutput;
+    this.hasComposer = config.concat !== undefined;
+    this.concat =
+      config.concat ??
+      ((parts) => {
+        // [LAW:no-silent-failure] Array.join would silently stringify objects.
+        // Check even the empty result against the host's declared output type.
+        if (parts.every((part) => typeof part === "string")) {
+          const text = parts.join("");
+          if (isOutput(text)) return text;
+        }
+        throw new Error("include with non-string output requires EngineConfig.concat");
+      });
+    this.truthy = config.concat
+      ? (value) => (isOutput(value) ? this.toString(value).length !== 0 : isTruthy(value))
+      : isTruthy;
     this.emitted = config.emitted ?? ((value) => value);
     this.decided = config.decided ?? (() => {});
     // [LAW:single-enforcer] Built-ins live in one registry; consumer
@@ -1036,10 +1065,15 @@ export class Engine<T> {
     // here, on the merged map — after overrides, so a consumer cannot
     // shadow a built-in with a malformed declaration. The gate then
     // derives counts from these declarations without re-checking them.
-    this.funcs = validateArgSpecs({
-      ...defaultBuiltins(this.toString, this.isT),
-      ...(config.funcs ?? {}),
-    });
+    this.funcs = validateArgSpecs(
+      bindTruth(
+        {
+          ...defaultBuiltins(this.toString, this.isT, this.truthy),
+          ...(config.funcs ?? {}),
+        },
+        this.truthy,
+      ),
+    );
   }
 
   /**
@@ -1205,7 +1239,7 @@ export class Engine<T> {
     const frame = constructFrame(scope);
     const { value: cond, reads } = this.read(ctx, (r) => this.evalPipe(node.pipe, frame, ctx, r));
     const arm = this.decide(reads, ctx, frame, node);
-    if (isTruthy(cond)) {
+    if (this.truthy(cond)) {
       this.evalList(node.list, frame, arm);
     } else if (node.elseList) {
       this.evalList(node.elseList, frame, arm);
@@ -1220,7 +1254,7 @@ export class Engine<T> {
     const frame = constructFrame(scope);
     const { value, reads } = this.read(ctx, (r) => this.evalPipe(node.pipe, frame, ctx, r));
     const arm = this.decide(reads, ctx, frame, node);
-    if (isTruthy(value)) {
+    if (this.truthy(value)) {
       this.evalList(node.list, pushScope(frame, { value, marks: arm.marks }), arm);
     } else if (node.elseList) {
       this.evalList(node.elseList, frame, arm);
@@ -1342,7 +1376,7 @@ export class Engine<T> {
   }
 
   // Helm's `include`: the define renders into a capture instead of the
-  // output, and its text is the call's value. What the body's fragments
+  // output, and the composed T is the call's value. What the body's fragments
   // depend on is what that value depends on, so their marks join `reads`.
   private include(
     registered: string,
@@ -1351,13 +1385,11 @@ export class Engine<T> {
     pos: Pos,
     ctx: EvalContext<T>,
     reads: Set<unknown>,
-  ): string {
+  ): T {
     const entry = this.definedEntry(name, pos, ctx);
-    const parts: string[] = [];
+    const parts: T[] = [];
     const emit = (value: T, marks: Marks): void => {
-      // [LAW:single-enforcer] T→string is the engine's `toString`, here as
-      // everywhere; a non-string T with none configured fails loudly.
-      parts.push(this.toString(value));
+      parts.push(value);
       for (const mark of marks) reads.add(mark);
     };
     const decided = (marks: Marks): void => {
@@ -1385,7 +1417,7 @@ export class Engine<T> {
         cause: e,
       });
     }
-    return parts.join("");
+    return this.concat(parts);
   }
 
   private evalBlock(
@@ -1585,7 +1617,7 @@ export class Engine<T> {
         pos,
         ctx.source,
         this.toString,
-        this.fromString as (s: string) => unknown,
+        (text) => this.lift(text, pos, ctx.source),
         this.isT,
       );
     } catch (e) {
@@ -1762,6 +1794,9 @@ export class Engine<T> {
 
   // The fragment an action's value becomes on the output stream.
   private lift(value: unknown, pos: Pos, source: string | undefined): T {
+    // A native composer may return a primitive T. Re-lifting it here or
+    // at a liftable argument would apply the host conversion twice.
+    if (this.hasComposer && this.isT(value)) return value as T;
     // Matches Go's text/template, which prints `<no value>` for a nil
     // pipeline rather than skipping the emit.
     if (value === null || value === undefined) return this.fromString("<no value>");

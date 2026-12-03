@@ -17,7 +17,7 @@
  * - Sub-template inheritance: Defines, the opaque set a parse can invoke
  *   (Template.defines, Engine.parse's `inherit` parameter).
  * - Error classes: FailError (thrown by sprig `fail`).
- * - `include`: Helm's render-a-define-to-a-string func, opt-in via `funcs`.
+ * - `include`: render a define as a value of the engine's output type, opt-in via `funcs`.
  * - Provenance: `marked` / `unmarked` / Marked, the carrier a func returns to mark its
  *   call (reported through EngineConfig.emitted / decided).
  *
@@ -49,6 +49,7 @@ export {
   type EngineConfig,
   type FuncMap,
   type MissingKeyOption,
+  type OutputComposition,
   type ReferencedArg,
   type ReferencedCall,
   type ReferencedLiteral,

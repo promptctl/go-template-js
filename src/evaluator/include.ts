@@ -1,6 +1,6 @@
 /**
  * `include` — Helm's function for rendering a `{{ define }}` by name and
- * returning its text, so a sub-template's output can be piped, tested,
+ * returning its composed output, so a sub-template's output can be piped, tested,
  * defaulted or bound like any other value. `{{ template }}` renders the same
  * define but writes straight to the output, where none of that can reach it.
  *
@@ -25,12 +25,12 @@ const render = (): never => {
   throw new Error("include was called outside the evaluator's dispatch");
 };
 
-/** Helm's `include(name string, data interface{}) (string, error)`. */
+/** Render a named define and return the engine’s output type (a string on string engines). */
 export const include: TemplateFunc = {
   fn: render,
   argTypes: ["string", "value"],
   arity: { kind: "exact" },
-  returnType: "string",
+  returnType: "T",
 };
 
 /** True iff `fn` is `include`, under whatever name or copy it was registered. */
