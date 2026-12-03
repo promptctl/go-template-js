@@ -31,18 +31,18 @@ export function sprigDefaults(): FuncMap {
     // test is variadic, so `default "fallback"` with nothing to test is
     // a legal call that yields the fallback.
     default: {
-      fn: (a, b) => defaultFn(a, b),
+      fn: defaultFn,
       argTypes: ["value", "truthy"],
       arity: { kind: "variadic" },
     },
-    empty: { fn: (v) => empty(v), argTypes: ["truthy"], arity: { kind: "exact" } },
+    empty: { fn: empty, argTypes: ["truthy"], arity: { kind: "exact" } },
     coalesce: {
-      fn: (...vs) => coalesce(...vs),
+      fn: coalesce,
       argTypes: ["truthy"],
       arity: { kind: "variadic" },
     },
     ternary: {
-      fn: (a, b, c) => ternary(a, b, c),
+      fn: ternary,
       argTypes: ["value", "value", "truthy"],
       arity: { kind: "exact" },
     },

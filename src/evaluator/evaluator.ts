@@ -55,7 +55,7 @@ import {
   typeNameOf,
   UnprintableError,
 } from "./builtins.js";
-import { CapturedText, includeKind, isCapturedText } from "./include.js";
+import { isInclude } from "./include.js";
 import { isLazy } from "./lazy.js";
 import { Marked, type Marks, NO_MARKS, readCarrier, unionMarks } from "./marks.js";
 import {
@@ -68,7 +68,7 @@ import {
   rootScope,
   type Scope,
 } from "./scope.js";
-import { isTruthy } from "./truthy.js";
+import { bindTruth, isTruthy } from "./truthy.js";
 
 // ---------------------------------------------------------------------------
 // Public API.
@@ -539,7 +539,19 @@ function validateArgSpecs(funcs: FuncMap): FuncMap {
 export type EngineConfig<T> = EngineConfigFields<T> &
   ([T] extends [string] ? unknown : { readonly isT: (value: unknown) => value is T });
 
-interface EngineConfigFields<T> {
+export interface OutputComposition<T> {
+  /**
+   * Compose a define's ordered output into one T for `include`. Empty input
+   * produces empty output. Nested composition must preserve the same content
+   * and range metadata as composing all the fragments at once.
+   * Strings default to exact concatenation. Supply this for rich output.
+   * For primitive output, the engine's ordinary text lift must round-trip
+   * a composed value when it is emitted again.
+   */
+  readonly concat: (parts: readonly T[]) => T;
+}
+
+interface EngineConfigFields<T> extends Partial<OutputComposition<T>> {
   /** Convert a text literal (or string-returning function result) into T. */
   readonly fromString: (s: string) => T;
   /**
@@ -652,8 +664,7 @@ interface Arms {
 interface EvalContext<T> {
   // Where a fragment goes once produced. The root evaluation's sink
   // pushes through `emitted` onto the output; `include`'s sink captures
-  // the fragment instead, because a captured fragment never reaches the
-  // output until the caller emits the result.
+  // the fragment for composition. A later action can emit the composed T.
   readonly emit: (value: T, marks: Marks) => void;
   // Where a decision's marks go. The root's sink is the engine's `decided`;
   // `include`'s also joins them to its result, which hangs on every
@@ -984,9 +995,8 @@ export class Engine<T> {
   // function that downstream func bodies will re-use to flatten.
   private readonly toString: (value: unknown) => string;
   private readonly isT: IsT;
-  // [LAW:types-are-the-program] Only the producing engine can replay a
-  // capture as its T. The template value exposes its text, never this array.
-  private readonly captures = new WeakMap<CapturedText, readonly T[]>();
+  private readonly concat: (parts: readonly T[]) => T;
+  private readonly truthy: (value: unknown) => boolean;
   private readonly funcs: FuncMap;
   // [LAW:single-enforcer] One field, consulted only at `resolveFieldChain`.
   // [LAW:one-source-of-truth] Default is `"default"` so the engine
@@ -1028,8 +1038,25 @@ export class Engine<T> {
     // tokenization at parse time. Fail loud at the only place the
     // mistake can be detected.
     this.delims = validateDelims(config.delims);
-    const isT = config.isT ?? DEFAULT_IS_T;
-    this.isT = (value) => !isCapturedText(value) && isT(value);
+    const isOutput = config.isT ?? ((v: unknown): v is T => DEFAULT_IS_T(v));
+    this.isT = isOutput;
+    this.concat =
+      config.concat ??
+      ((parts) => {
+        // [LAW:no-silent-failure] Array.join would silently stringify objects.
+        // Check even the empty result against the host's declared output type.
+        if (parts.every((part) => typeof part === "string")) {
+          const text = parts.join("");
+          if (isOutput(text)) return text;
+        }
+        throw new Error("include with non-string output requires EngineConfig.concat");
+      });
+    this.truthy = config.concat
+      ? (value) =>
+          typeof value !== "string" && isOutput(value)
+            ? this.toString(value).length !== 0
+            : isTruthy(value)
+      : isTruthy;
     this.emitted = config.emitted ?? ((value) => value);
     this.decided = config.decided ?? (() => {});
     // [LAW:single-enforcer] Built-ins live in one registry; consumer
@@ -1040,10 +1067,15 @@ export class Engine<T> {
     // here, on the merged map — after overrides, so a consumer cannot
     // shadow a built-in with a malformed declaration. The gate then
     // derives counts from these declarations without re-checking them.
-    this.funcs = validateArgSpecs({
-      ...defaultBuiltins(this.toString, this.isT),
-      ...(config.funcs ?? {}),
-    });
+    this.funcs = validateArgSpecs(
+      bindTruth(
+        {
+          ...defaultBuiltins(this.toString, this.isT, this.truthy),
+          ...(config.funcs ?? {}),
+        },
+        this.truthy,
+      ),
+    );
   }
 
   /**
@@ -1147,7 +1179,7 @@ export class Engine<T> {
           // (`{{ $x := pipe }}`) contribute no output — they're pure
           // assignment statements. Only assignment-free actions emit.
           if (node.pipe.decls.length === 0) {
-            this.emitValue(value, node.pos, ctx, unionMarks(reads, ctx.marks));
+            ctx.emit(this.lift(value, node.pos, ctx.source), unionMarks(reads, ctx.marks));
           }
         });
         return;
@@ -1209,7 +1241,7 @@ export class Engine<T> {
     const frame = constructFrame(scope);
     const { value: cond, reads } = this.read(ctx, (r) => this.evalPipe(node.pipe, frame, ctx, r));
     const arm = this.decide(reads, ctx, frame, node);
-    if (isTruthy(cond)) {
+    if (this.truthy(cond)) {
       this.evalList(node.list, frame, arm);
     } else if (node.elseList) {
       this.evalList(node.elseList, frame, arm);
@@ -1224,7 +1256,7 @@ export class Engine<T> {
     const frame = constructFrame(scope);
     const { value, reads } = this.read(ctx, (r) => this.evalPipe(node.pipe, frame, ctx, r));
     const arm = this.decide(reads, ctx, frame, node);
-    if (isTruthy(value)) {
+    if (this.truthy(value)) {
       this.evalList(node.list, pushScope(frame, { value, marks: arm.marks }), arm);
     } else if (node.elseList) {
       this.evalList(node.elseList, frame, arm);
@@ -1345,25 +1377,21 @@ export class Engine<T> {
     }
   }
 
-  // Both registrations render the same body into a private sink. Its
-  // emissions and decisions contribute to the dependencies of the result.
+  // Helm's `include`: the define renders into a capture instead of the
+  // output, and the composed T is the call's value. What the body's fragments
+  // depend on is what that value depends on, so their marks join `reads`.
   private include(
-    kind: "text" | "fragments",
     registered: string,
     name: string,
     data: unknown,
     pos: Pos,
     ctx: EvalContext<T>,
     reads: Set<unknown>,
-  ): string | CapturedText {
+  ): T {
     const entry = this.definedEntry(name, pos, ctx);
-    const parts: string[] = [];
-    const fragments: T[] | undefined = kind === "fragments" ? [] : undefined;
+    const parts: T[] = [];
     const emit = (value: T, marks: Marks): void => {
-      // [LAW:single-enforcer] T→string is the engine's `toString`, here as
-      // everywhere; a non-string T with none configured fails loudly.
-      parts.push(this.toString(value));
-      fragments?.push(value);
+      parts.push(value);
       for (const mark of marks) reads.add(mark);
     };
     const decided = (marks: Marks): void => {
@@ -1391,11 +1419,7 @@ export class Engine<T> {
         cause: e,
       });
     }
-    const text = parts.join("");
-    if (!fragments) return text;
-    const capture = new CapturedText(text);
-    this.captures.set(capture, fragments);
-    return capture;
+    return this.concat(parts);
   }
 
   private evalBlock(
@@ -1588,16 +1612,7 @@ export class Engine<T> {
     reads: Set<unknown>,
   ): unknown {
     try {
-      enforceArgTypes(
-        name,
-        fn,
-        args,
-        pos,
-        ctx.source,
-        this.toString,
-        this.fromString as (s: string) => unknown,
-        this.isT,
-      );
+      enforceArgTypes(name, fn, args, pos, ctx.source, this.toString, this.fromString, this.isT);
     } catch (e) {
       // The gate's own errors are positioned already; a failure it meets
       // while probing (a cyclic structure) is reported at the call as Go
@@ -1619,10 +1634,9 @@ export class Engine<T> {
       // [LAW:dataflow-not-control-flow] The gate and the error path below
       // are the same for every call; `include` differs only in which body
       // runs, because its body is a render the evaluator owns.
-      const kind = includeKind(fn);
       result = readCarrier(
-        kind !== undefined
-          ? this.include(kind, name, args[0] as string, args[1], pos, ctx, reads)
+        isInclude(fn)
+          ? this.include(name, args[0] as string, args[1], pos, ctx, reads)
           : (fn.fn as (...a: unknown[]) => unknown)(...args),
         reads,
       );
@@ -1770,20 +1784,6 @@ export class Engine<T> {
   // -------------------------------------------------------------------
   // Output stream.
   // -------------------------------------------------------------------
-
-  private emitValue(value: unknown, pos: Pos, ctx: EvalContext<T>, marks: Marks): void {
-    if (isCapturedText(value)) {
-      const fragments = this.captures.get(value);
-      if (!fragments) {
-        throw new EvalError("cannot emit fragments captured by a different engine", pos, {
-          source: ctx.source,
-        });
-      }
-      for (const fragment of fragments) ctx.emit(fragment, marks);
-      return;
-    }
-    ctx.emit(this.lift(value, pos, ctx.source), marks);
-  }
 
   // The fragment an action's value becomes on the output stream.
   private lift(value: unknown, pos: Pos, source: string | undefined): T {

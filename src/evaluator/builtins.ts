@@ -18,7 +18,7 @@ import { isStackOverflow, TypeMismatchError } from "../errors.js";
 import { deepEqual } from "../sprig/types/deepEqual.js";
 import type { FuncMap } from "./evaluator.js";
 import { markLazy } from "./lazy.js";
-import { isTruthy } from "./truthy.js";
+import { isTruthy as defaultIsTruthy, type TruthPredicate } from "./truthy.js";
 
 // ---------------------------------------------------------------------------
 // Eager built-ins.
@@ -29,7 +29,11 @@ import { isTruthy } from "./truthy.js";
 // Two callsites (probe at the gate, flatten in the body) — one source of truth.
 // ---------------------------------------------------------------------------
 
-function eagerBuiltins(toString: (v: unknown) => string, isT: IsT): FuncMap {
+function eagerBuiltins(
+  toString: (v: unknown) => string,
+  isT: IsT,
+  isTruthy: TruthPredicate,
+): FuncMap {
   return {
     // Comparison — Go template promotes numeric types and compares
     // strings/bools by value. We match that by leaning on JS `<`/`===`
@@ -220,7 +224,7 @@ function eagerBuiltins(toString: (v: unknown) => string, isT: IsT): FuncMap {
 // consulted for truthiness.
 // ---------------------------------------------------------------------------
 
-function lazyBuiltins(): FuncMap {
+function lazyBuiltins(isTruthy: TruthPredicate): FuncMap {
   return {
     and: markLazy({
       argTypes: ["truthy", "truthy"],
@@ -253,8 +257,12 @@ function lazyBuiltins(): FuncMap {
 // Public default registry.
 // ---------------------------------------------------------------------------
 
-export function defaultBuiltins(toString: (v: unknown) => string, isT: IsT): FuncMap {
-  return { ...eagerBuiltins(toString, isT), ...lazyBuiltins() };
+export function defaultBuiltins(
+  toString: (v: unknown) => string,
+  isT: IsT,
+  isTruthy: TruthPredicate = defaultIsTruthy,
+): FuncMap {
+  return { ...eagerBuiltins(toString, isT, isTruthy), ...lazyBuiltins(isTruthy) };
 }
 
 // ---------------------------------------------------------------------------

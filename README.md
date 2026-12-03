@@ -279,7 +279,7 @@ Go template's runtime built-ins (the names listed under "Built-in functions" abo
 
 ## Rendering a define as a value: `include`
 
-`{{ template "name" . }}` writes a define's output straight into the result, where nothing can touch it. `include` is Helm's answer: it renders the define and returns the text as a string, so the output can be piped, tested, defaulted or stored like any other value.
+`{{ template "name" . }}` writes a define's output straight into the result. `{{ include "name" . }}` returns that output as one value you can pipe, test, or store. A string engine returns a string, as in Helm. A rich engine composes the rendered fragments into one value of its own output type.
 
 ```gotemplate
 {{ define "user" }}{{ .first }} {{ .last }}{{ end }}
@@ -305,34 +305,17 @@ const engine = createEngine<string>({
 });
 ```
 
-It behaves as Helm's `include` does, and the conformance corpus checks it against that implementation in Go (`conformance/fixtures/include-helm-uses`). The one exception is recursion depth: Helm stops a define recursing past 1000 levels, and here the JS host's stack runs out first (see [Divergences from Go](#divergences-from-go)).
+On string engines it behaves as Helm's `include` does, and the conformance corpus checks it against that implementation in Go (`conformance/fixtures/include-helm-uses`). The one exception is recursion depth: Helm stops a define recursing past 1000 levels, and here the JS host's stack runs out first (see [Divergences from Go](#divergences-from-go)).
 
 - The body sees its data argument as both `.` and `$`, never the caller's variables, the same as with `{{ template }}`. With no data to pass, pass `.` or `nil` explicitly.
 - It renders any define it can see, inherited ones included (`engine.parse(src, helpers.defines())`).
 - An undefined name fails at the call with `template "name" is not defined`. An error inside the body fails at the call as `error calling include "name": <what went wrong>`. Its `cause` is the body's own error, with its class and its position in the source that declared the define. A `fail` in the body stays a `FailError`.
-- With a non-string `T`, the body's fragments are flattened through the engine's `toString` and the result is one string. An engine with a non-string `T` and no `toString` fails loudly the first time `include` runs.
+- A string engine joins the emitted strings in order. Every UTF-16 code unit is preserved, including whitespace, escapes, and unpaired surrogates.
+- The standard string engine uses `fromString: s => s`. If you supply a custom text conversion, the engine calls it when emitting any primitive or passing a string to a `"liftable"` argument. For nested captures to render identically, this conversion must pass its own composed output through unchanged. A conversion that adds brackets on every call will add brackets on every emission. Structured output such as `RichText` travels through those boundaries as the original object.
+- A rich engine supplies `concat(parts: readonly T[]): T`. The result of `include` is an ordinary `T`: it can be bound, emitted, or passed to a function that accepts `"T"`. Use `toString` explicitly before a string-only transformation. With a rich composer, `if` and `with` use the visible text from the engine’s `toString` to test presence; `with` binds the original value.
+- A composer must accept empty input, preserve the order and metadata of the content, and produce equivalent output for nested and flat composition. Treat the parts as read-only so a captured value can be reused. The [standalone RichText demo](https://github.com/promptctl/go-template-js/blob/v0.14.0/demo/rich-text/include.ts) shows link-preserving composition and a text edit with `RichText.slice`.
+- **Migrating from 0.13.0:** Register `include` in place of `includeFragments` and supply the rich type’s `concat` adapter.
 - Provenance carries through: every mark the body read, including those of a decision whose arm emitted nothing, and every mark on the data argument, reach the emission that uses the result.
-
-### Capturing rich output
-
-A host that renders links, styled text, or actions can register `includeFragments` under the template name `include`. Keep the engine’s usual `fromString`, `toString`, and `isT` configuration.
-
-```ts
-import { includeFragments } from "@promptctl/go-template-js";
-
-const extraFuncs = { include: includeFragments }; // merge into the engine’s funcs
-```
-
-```gotemplate
-{{ define "item" }}Tool: {{ link .url .label }}{{ end }}
-{{ $item := include "item" . }}{{ with $item }}{{ . }}{{ end }}
-```
-
-The define runs once. Emitting the captured value replays each original fragment in order, including its identity, so styles, link targets, and host-owned action data stay on their original runs. Binding a capture defers the host’s `emitted` hook until replay. Each replayed fragment and each decision that reads the capture receives the dependencies of the captured output.
-
-At capture time the engine also takes a snapshot of the visible text using its configured `toString` on each fragment. An empty snapshot takes the empty branch of `if` and `with`, even when the body produced a styled fragment with a zero-length label. Whitespace counts as text. To use a string-only function such as `upper`, write `{{ $item | toString | upper }}`. That pipeline emits plain text. Passing the capture directly to a strict string slot raises `TypeMismatchError`.
-
-A capture can be replayed by the engine that produced it. To pass its label to a different engine, convert it to a string. Hosts that also use Helm string pipelines can expose both registrations, for example `funcs: { include, includeFragments }`.
 
 ### Rendering a define by name
 
@@ -403,9 +386,9 @@ Every error carries `pos`, `source`, and a `kind` discriminator. `.toString()` p
 
 The package exports exactly the following from `"@promptctl/go-template-js"` — anything else is internal and may change at any time:
 
-- Engine: `createEngine`, `Engine`, `Template`, `EngineConfig`, `FuncMap`, `TemplateFunc`, `ArgType`, `Arity`, `MissingKeyOption`, `Delims`.
+- Engine: `createEngine`, `Engine`, `Template`, `EngineConfig`, `OutputComposition`, `FuncMap`, `TemplateFunc`, `ArgType`, `Arity`, `MissingKeyOption`, `Delims`.
 - Provenance: `marked`, `unmarked`, `Marked`.
-- Sub-templates: `include`, `includeFragments`.
+- Sub-templates: `include`.
 - Errors: `TemplateError`, `ParseError`, `EvalError`, `FuncNotFoundError`, `ArgCountError`, `ArgCount`, `TypeMismatchError`, `MissingFieldError`, `FailError`, `ErrorKind`.
 - Sprig categories: `sprigDefaults`, `sprigStrings`, `sprigMath`, `sprigLists`, `sprigDicts`, `sprigRegex`, `sprigTypes`, `sprigConversions`, `sprigSemver`, `sprigFlow`, `sprigRandom`, `sprigHash`, `sprigDatetime`.
 

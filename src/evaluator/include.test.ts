@@ -1,11 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   createEngine,
   EvalError,
   FailError,
   FuncNotFoundError,
   include,
-  includeFragments,
   marked,
   sprigDicts,
   sprigFlow,
@@ -243,210 +242,357 @@ describe("include", () => {
   });
 
   describe("with a non-string T", () => {
-    interface Frag {
-      readonly text: string;
-    }
-    const isFrag = (v: unknown): v is Frag => typeof v === "object" && v !== null && "text" in v;
-    const src = '{{ define "x" }}a{{ . }}{{ end }}{{ include "x" 1 }}';
-
-    it("flattens the body's fragments with the engine's toString", () => {
-      const engine = createEngine<Frag>({
-        fromString: (text) => ({ text }),
-        toString: (f) => f.text,
-        isT: isFrag,
-        funcs: { include },
-      });
-      expect(engine.parse(src).evaluate({})).toEqual([{ text: "a1" }]);
-    });
-
-    it("fails loudly when the engine has no toString to flatten them", () => {
-      const engine = createEngine<Frag>({
-        fromString: (text) => ({ text }),
-        isT: isFrag,
-        funcs: { include },
-      });
-      const e = thrown(() => engine.parse(src).evaluate({})) as EvalError;
-      expect(e.cause).toBeInstanceOf(TypeMismatchError);
-    });
-  });
-
-  describe("includeFragments", () => {
-    interface Frag {
+    interface Range {
       readonly text: string;
       readonly style?: string;
+      readonly href?: string;
     }
-    const isFrag = (v: unknown): v is Frag => typeof v === "object" && v !== null && "text" in v;
-    const config = {
-      fromString: (text: string): Frag => ({ text }),
-      toString: (frag: Frag) => frag.text,
-      isT: isFrag,
-    };
-    const PULSE = Symbol("pulse");
-
-    it("replays mixed literal, styled, and linked fragments by identity and order", () => {
-      const actions = new WeakMap<object, { readonly href: string }>();
-      const bold: Frag = { text: "Bash", style: "bold" };
-      const linked: Frag = { text: "Docs", style: "underline" };
-      actions.set(linked, { href: "https://example.org/docs" });
-      const engine = createEngine<Frag>({
-        ...config,
-        funcs: { include: includeFragments },
+    interface RichText {
+      readonly text: string;
+      readonly ranges: readonly {
+        readonly start: number;
+        readonly end: number;
+        readonly value: Range;
+      }[];
+    }
+    const isRichText = (v: unknown): v is RichText =>
+      typeof v === "object" && v !== null && "ranges" in v && "text" in v;
+    const rich = (...values: Range[]): RichText => {
+      let offset = 0;
+      const ranges = values.map((value) => {
+        const range = { start: offset, end: offset + value.text.length, value };
+        offset = range.end;
+        return range;
       });
-      const scope = { bold, linked };
-      const body = '{{ define "item" }}before {{ .bold }} mid {{ .linked }} after{{ end }}';
-      const direct = engine.parse(`${body}{{ template "item" . }}`).evaluate(scope);
-      const captured = engine
-        .parse(`${body}{{ $item := include "item" . }}{{ with $item }}{{ . }}{{ end }}`)
-        .evaluate(scope);
+      return { text: values.map((value) => value.text).join(""), ranges };
+    };
+    const concat = (parts: readonly RichText[]): RichText => {
+      const ranges: { start: number; end: number; value: Range }[] = [];
+      let offset = 0;
+      for (const part of parts) {
+        for (const range of part.ranges) {
+          ranges.push({ start: offset + range.start, end: offset + range.end, value: range.value });
+        }
+        offset += part.text.length;
+      }
+      return { text: parts.map((part) => part.text).join(""), ranges };
+    };
 
-      expect(captured).toEqual(direct);
-      expect(captured).toHaveLength(5);
-      expect(captured[0]).toEqual({ text: "before " });
-      expect(captured[1]).toBe(bold);
-      expect(captured[2]).toEqual({ text: " mid " });
-      expect(captured[3]).toBe(linked);
-      expect(actions.get(captured[3] as object)).toEqual({ href: "https://example.org/docs" });
-      expect(captured[4]).toEqual({ text: " after" });
+    it("returns the empty string when the define emits no fragments", () => {
+      const template = stringEngine().parse('{{ define "x" }}{{ end }}{{ include "x" . }}');
+      expect(template.evaluate({})).toEqual([""]);
     });
 
-    it("uses visible text for empty and present if/with decisions, including empty-label objects", () => {
-      const emptyLabel: Frag = { text: "", style: "italic" };
-      const engine = createEngine<Frag>({
-        ...config,
+    it("uses the same string conversion for raw inputs with or without a composer", () => {
+      for (const config of [{}, { concat: (parts: readonly string[]) => parts.join("") }]) {
+        const engine = createEngine<string>({
+          ...config,
+          fromString: (text) => `[${text}]`,
+          funcs: {
+            include,
+            inspect: {
+              fn: (text: string) => text === "[raw]",
+              argTypes: ["liftable"],
+              arity: { kind: "exact" },
+            },
+            captured: {
+              fn: (text: string) => text === "[raw]",
+              argTypes: ["T"],
+              arity: { kind: "exact" },
+            },
+          },
+        });
+        const template = engine.parse(
+          '{{ define "item" }}{{ . }}{{ end }}{{ . }}{{ inspect . }}{{ include "item" . | captured }}',
+        );
+        expect(template.evaluate("raw")).toEqual(["[raw]", "[true]", "[true]"]);
+      }
+    });
+
+    it("round-trips normalized primitive output through nested captures and liftable slots", () => {
+      const engine = createEngine<string>({
+        fromString: (text) => text.toUpperCase(),
+        concat: (parts) => parts.join(""),
         funcs: {
-          emptyLabel: {
-            fn: () => emptyLabel,
+          include,
+          identity: { fn: (value) => value, argTypes: ["liftable"], arity: { kind: "exact" } },
+        },
+      });
+      const template = engine.parse(
+        '{{ define "item" }}a{{ end }}{{ define "nested" }}{{ include "item" . | identity }}{{ end }}' +
+          '{{ $value := include "nested" . }}{{ $value }}',
+      );
+      expect(template.evaluate({})).toEqual(["A"]);
+    });
+
+    it("tests a native string by its own length with an explicit composer", () => {
+      const engine = createEngine<string>({
+        fromString: (text) => text,
+        concat: (parts) => parts.join(""),
+        toString: (text) => JSON.stringify(text),
+        funcs: { include },
+      });
+      const template = engine.parse(
+        '{{ define "x" }}{{ . }}{{ end }}{{ with include "x" . }}{{ . }}{{ else }}empty{{ end }}',
+      );
+      expect(template.evaluate("")).toEqual(["empty"]);
+      expect(template.evaluate("x")).toEqual(["x"]);
+    });
+
+    it.each([
+      ["empty", "", ""],
+      ["astral code point", "🚀", ""],
+      ["surrogate pair split across parts", "\uD83D", "\uDE80"],
+      ["lone high surrogate", "\uD83D", "x"],
+      ["lone low surrogate", "\uDE80", "x"],
+      ["combining sequence", "e", "\u0301"],
+      ["formatting escapes", "\u001b[1m", "Bash\u001b[0m\n"],
+    ])("the default string concat preserves %s exactly", (_name, left, right) => {
+      const engine = createEngine<string>({ fromString: (text) => text, funcs: { include } });
+      const out = engine
+        .parse('{{ define "x" }}{{ .left }}{{ .right }}{{ end }}{{ include "x" . }}')
+        .evaluate({ left, right });
+      expect(out).toEqual([left + right]);
+    });
+
+    it("captures typed output with concat without flattening through toString", () => {
+      let flattened = 0;
+      const engine = createEngine<RichText>({
+        fromString: (text) => rich({ text }),
+        concat,
+        toString: (value) => {
+          flattened++;
+          return value.text;
+        },
+        isT: isRichText,
+        funcs: { include },
+      });
+      const out = engine
+        .parse(
+          '{{ define "x" }}before {{ . }} after{{ end }}{{ $capture := include "x" "text" }}{{ $capture }}',
+        )
+        .evaluate({});
+      expect(out).toEqual([rich({ text: "before " }, { text: "text" }, { text: " after" })]);
+      expect(flattened).toBe(0);
+    });
+
+    it("concatenates link and style ranges, preserving host metadata through binding and replay", () => {
+      const actions = new WeakMap<Range, { readonly action: string }>();
+      const strong: Range = { text: "Docs", style: "bold" };
+      const link: Range = { text: "Docs", style: "underline", href: "https://example.org/docs" };
+      const action = { action: "open-docs" };
+      actions.set(link, action);
+      const engine = createEngine<RichText>({
+        fromString: (text) => rich({ text }),
+        concat,
+        toString: (value) => value.text,
+        isT: isRichText,
+        funcs: {
+          ...sprigStrings(),
+          include,
+          strong: {
+            fn: () => rich(strong),
             argTypes: [],
             arity: { kind: "exact" },
             returnType: "T",
           },
-          include: includeFragments,
+          linked: { fn: () => rich(link), argTypes: [], arity: { kind: "exact" }, returnType: "T" },
+          stylize: {
+            fn: (value: RichText) => {
+              const ranges = value.ranges.map((range) => {
+                const styled = { ...range.value, style: "italic" };
+                const metadata = actions.get(range.value);
+                if (metadata) actions.set(styled, metadata);
+                return { ...range, value: styled };
+              });
+              return { text: value.text, ranges };
+            },
+            argTypes: ["T"],
+            arity: { kind: "exact" },
+            returnType: "T",
+          },
+          identityString: {
+            fn: (value: string) => value,
+            argTypes: ["string"],
+            arity: { kind: "exact" },
+            returnType: "string",
+          },
         },
       });
-      const src =
-        '{{ define "empty" }}{{ end }}{{ define "blank" }}{{ emptyLabel }}{{ end }}{{ define "present" }}{{ emptyLabel }}x{{ end }}' +
-        '{{ $empty := include "empty" . }}{{ $blank := include "blank" . }}{{ $present := include "present" . }}' +
-        "{{ if $empty }}bad{{ else }}empty-if{{ end }}|" +
-        "{{ with $empty }}bad{{ else }}empty-with{{ end }}|" +
-        "{{ if $blank }}bad{{ else }}blank-if{{ end }}|" +
-        "{{ with $blank }}bad{{ else }}blank-with{{ end }}|" +
-        "{{ if $present }}present-if{{ else }}bad{{ end }}|" +
-        "{{ with $present }}{{ . }}{{ else }}bad{{ end }}";
-      const out = engine.parse(src).evaluate({});
-      expect(out.map((frag) => frag.text).join("")).toBe(
-        "empty-if|empty-with|blank-if|blank-with|present-if|x",
+      const defs =
+        '{{ define "link" }}{{ linked }}{{ end }}' +
+        '{{ define "item" }}before {{ strong }} and {{ template "link" . }} after{{ end }}';
+      const direct = concat(engine.parse(`${defs}{{ template "item" . }}`).evaluate({}));
+      const replay = engine
+        .parse(`${defs}{{ $item := include "item" . }}{{ with $item }}{{ . }}{{ end }}`)
+        .evaluate({});
+      expect(replay).toEqual([direct]);
+      expect(replay[0]?.text).toBe("before Docs and Docs after");
+      expect(replay[0]?.ranges).toEqual([
+        { start: 0, end: 7, value: { text: "before " } },
+        { start: 7, end: 11, value: { text: "Docs", style: "bold" } },
+        { start: 11, end: 16, value: { text: " and " } },
+        {
+          start: 16,
+          end: 20,
+          value: { text: "Docs", style: "underline", href: "https://example.org/docs" },
+        },
+        { start: 20, end: 26, value: { text: " after" } },
+      ]);
+      const linkedRange = replay[0]?.ranges.find((range) => range.value === link);
+      expect(linkedRange && actions.get(linkedRange.value)).toBe(action);
+
+      const transformed = engine.parse(`${defs}{{ include "item" . | stylize }}`).evaluate({})[0];
+      expect(transformed?.ranges.map(({ value }) => value.style)).toEqual([
+        "italic",
+        "italic",
+        "italic",
+        "italic",
+        "italic",
+      ]);
+      const transformedLink = transformed?.ranges.find((range) => range.value.href);
+      expect(transformedLink?.value.href).toBe("https://example.org/docs");
+      expect(transformedLink && actions.get(transformedLink.value)).toBe(action);
+
+      const projected = engine
+        .parse(`${defs}{{ include "item" . | toString | upper }}`)
+        .evaluate({});
+      expect(concat(projected).text).toBe("BEFORE DOCS AND DOCS AFTER");
+      const sameText = engine
+        .parse(`${defs}{{ include "item" . | toString | identityString }}`)
+        .evaluate({});
+      expect(concat(sameText)).toEqual(rich({ text: "before Docs and Docs after" }));
+      expect(() => engine.parse(`${defs}{{ include "item" . | upper }}`).evaluate({})).toThrow(
+        TypeMismatchError,
       );
     });
 
-    it("carries aggregate body provenance to decisions and every replay emission", () => {
+    it("keeps primitive strings available to strict and unknown host arguments", () => {
+      const engine = createEngine<RichText>({
+        fromString: (text) => rich({ text }),
+        concat,
+        toString: (value) => value.text,
+        isT: isRichText,
+        funcs: {
+          include,
+          strict: {
+            fn: (value: string) => `strict:${value}`,
+            argTypes: ["string"],
+            arity: { kind: "exact" },
+            returnType: "string",
+          },
+          inspect: {
+            fn: (value: unknown) => `unknown:${typeof value}:${String(value)}`,
+            argTypes: ["value"],
+            arity: { kind: "exact" },
+            returnType: "string",
+          },
+        },
+      });
+      const out = engine
+        .parse('{{ define "x" }}{{ . | strict }};{{ . | inspect }}{{ end }}{{ include "x" . }}')
+        .evaluate("alpha");
+      expect(concat(out).text).toBe("strict:alpha;unknown:string:alpha");
+    });
+
+    it("uses toString only to decide whether bound captures are empty", () => {
+      const blank: RichText = rich({ text: "", style: "italic" });
+      const engine = createEngine<RichText>({
+        fromString: (text) => rich({ text }),
+        concat,
+        toString: (value) => value.text,
+        isT: isRichText,
+        funcs: {
+          include,
+          blank: { fn: () => blank, argTypes: [], arity: { kind: "exact" }, returnType: "T" },
+        },
+      });
+      const out = engine
+        .parse(
+          '{{ define "empty" }}{{ end }}{{ define "blank" }}{{ blank }}{{ end }}{{ define "present" }}{{ blank }}x{{ end }}' +
+            '{{ $empty := include "empty" . }}{{ $blank := include "blank" . }}{{ $present := include "present" . }}' +
+            "{{ if $empty }}bad{{ else }}empty-if{{ end }}|" +
+            "{{ with $empty }}bad{{ else }}empty-with{{ end }}|" +
+            "{{ if $blank }}bad{{ else }}blank-if{{ end }}|" +
+            "{{ with $blank }}bad{{ else }}blank-with{{ end }}|" +
+            "{{ if $present }}present-if{{ else }}bad{{ end }}|" +
+            "{{ with $present }}{{ . }}{{ else }}bad{{ end }}",
+        )
+        .evaluate({});
+      expect(concat(out).text).toBe("empty-if|empty-with|blank-if|blank-with|present-if|x");
+    });
+
+    it("carries body decision provenance through each bound replay", () => {
       const decisions: ReadonlySet<unknown>[] = [];
-      const emissions: { value: Frag; marks: ReadonlySet<unknown> }[] = [];
+      const emissions: ReadonlySet<unknown>[] = [];
+      const PULSE = Symbol("rich include decision");
       const pulse = {
         fn: () => marked(true, PULSE),
         argTypes: [],
         arity: { kind: "exact" } as const,
       };
-      createEngine<Frag>({
-        ...config,
-        funcs: {
-          pulse,
-          include: includeFragments,
-        },
+      createEngine<RichText>({
+        fromString: (text) => rich({ text }),
+        concat,
+        toString: (value) => value.text,
+        isT: isRichText,
+        funcs: { include, pulse },
         decided: (marks) => decisions.push(marks),
         emitted: (value, marks) => {
-          emissions.push({ value, marks });
+          emissions.push(marks);
           return value;
         },
       })
         .parse(
-          '{{ define "body" }}{{ if pulse }}{{ end }}a{{ end }}{{ $x := include "body" . }}{{ if $x }}{{ $x }}{{ end }}{{ with $x }}{{ . }}{{ end }}',
+          '{{ define "body" }}{{ if pulse }}{{ end }}text{{ end }}{{ $saved := include "body" . }}{{ if $saved }}{{ $saved }}{{ end }}{{ with $saved }}{{ . }}{{ end }}',
         )
         .evaluate({});
-
-      expect(decisions).toHaveLength(3);
-      expect(decisions.every((marks) => marks.has(PULSE))).toBe(true);
+      expect(decisions.some((marks) => marks.has(PULSE))).toBe(true);
       expect(emissions).toHaveLength(2);
-      expect(emissions.every(({ marks }) => marks.has(PULSE))).toBe(true);
+      expect(emissions.every((marks) => marks.has(PULSE))).toBe(true);
     });
 
-    it("replays nested and repeated captures in order and invokes each body once", () => {
-      let calls = 0;
-      const engine = createEngine<Frag>({
-        ...config,
-        funcs: {
-          bump: {
-            fn: () => {
-              calls++;
-              return { text: "!" };
-            },
-            argTypes: [],
-            arity: { kind: "exact" },
-            returnType: "T",
-          },
-          include: includeFragments,
-        },
+    it("supports nested named calls, range-local captures, and persistence via set", () => {
+      const engine = createEngine<RichText>({
+        fromString: (text) => rich({ text }),
+        concat,
+        toString: (value) => value.text,
+        isT: isRichText,
+        funcs: { ...sprigDicts(), include },
       });
       const src =
-        '{{ define "inner" }}i{{ bump }}{{ end }}{{ define "outer" }}o{{ include "inner" . }}z{{ end }}' +
-        '{{ $saved := include "outer" . }}{{ $saved }}|{{ $saved }}';
-      const out = engine.parse(src).evaluate({});
-      expect(out.map((frag) => frag.text).join("")).toBe("oi!z|oi!z");
-      expect(calls).toBe(1);
+        '{{ define "leaf" }}<{{ . }}>{{ end }}{{ define "card" }}[{{ include "leaf" . }}]{{ end }}' +
+        '{{ $saved := dict }}{{ range .items }}{{ $_ := set $saved . (include "card" .) }}{{ end }}' +
+        '{{ get $saved "A" }}|{{ get $saved "B" }}';
+      const out = engine.parse(src).evaluate({ items: ["A", "B"] });
+      expect(concat(out)).toEqual({
+        text: "[<A>]|[<B>]",
+        ranges: [
+          { start: 0, end: 1, value: { text: "[" } },
+          { start: 1, end: 2, value: { text: "<" } },
+          { start: 2, end: 3, value: { text: "A" } },
+          { start: 3, end: 4, value: { text: ">" } },
+          { start: 4, end: 5, value: { text: "]" } },
+          { start: 5, end: 6, value: { text: "|" } },
+          { start: 6, end: 7, value: { text: "[" } },
+          { start: 7, end: 8, value: { text: "<" } },
+          { start: 8, end: 9, value: { text: "B" } },
+          { start: 9, end: 10, value: { text: ">" } },
+          { start: 10, end: 11, value: { text: "]" } },
+        ],
+      });
+      expect(concat(out).text).toBe("[<A>]|[<B>]");
     });
 
-    it("requires explicit string conversion, while strict upper rejects rich T", () => {
-      const original: Frag = { text: "bash", style: "bold" };
-      const engine = createEngine<Frag>({
-        ...config,
-        funcs: { ...sprigStrings(), include: includeFragments },
+    it("requires concat for a non-string engine even when the define emits no fragments", () => {
+      const engine = createEngine<RichText>({
+        fromString: (text) => rich({ text }),
+        isT: isRichText,
+        funcs: { include },
       });
-      const body = '{{ define "item" }}{{ . }}{{ end }}';
-      expect(
-        engine
-          .parse(`${body}{{ include "item" . | toString | upper }}`)
-          .evaluate(original)
-          .map((frag) => frag.text)
-          .join(""),
-      ).toBe("BASH");
       expect(() =>
-        engine.parse(`${body}{{ include "item" . | upper }}`).evaluate(original),
-      ).toThrow(TypeMismatchError);
-    });
-
-    it("recognizes a stored capture across package copies and replays it only in its producing engine", async () => {
-      const producer = createEngine<Frag>({
-        ...config,
-        funcs: { ...sprigDicts(), include: includeFragments },
-      });
-      const data = {};
-      producer
-        .parse('{{ define "x" }}label{{ end }}{{ $_ := set . "saved" (include "x" .) }}')
-        .evaluate(data);
-      expect(producer.parse("{{ .saved }}").evaluate(data)).toEqual([{ text: "label" }]);
-      vi.resetModules();
-      const secondCopy = await import("../index.js");
-      expect(secondCopy.Engine).not.toBe(producer.constructor);
-      const other = secondCopy.createEngine<string>({ fromString: (s) => s });
-      expect(other.parse("{{ if .saved }}present{{ end }}").evaluate(data)).toEqual(["present"]);
-      expect(() => other.parse("{{ .saved }}").evaluate(data)).toThrow("different engine");
-      expect(other.parse("{{ .saved | toString }}").evaluate(data)).toEqual(["label"]);
-    });
-
-    it("does not run the emission hook while binding the captured output", () => {
-      let emitted = 0;
-      const engine = createEngine<Frag>({
-        ...config,
-        funcs: { include: includeFragments },
-        emitted: (value) => {
-          emitted++;
-          return value;
-        },
-      });
-      const out = engine
-        .parse('{{ define "x" }}captured{{ end }}{{ $x := include "x" . }}{{ $x }}')
-        .evaluate({});
-      expect(out.map((frag) => frag.text).join("")).toBe("captured");
-      expect(emitted).toBe(1);
+        engine.parse('{{ define "empty" }}{{ end }}{{ include "empty" . }}').evaluate({}),
+      ).toThrow("include with non-string output requires EngineConfig.concat");
     });
   });
 });

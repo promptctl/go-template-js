@@ -17,7 +17,7 @@
  * - Sub-template inheritance: Defines, the opaque set a parse can invoke
  *   (Template.defines, Engine.parse's `inherit` parameter).
  * - Error classes: FailError (thrown by sprig `fail`).
- * - `include` and `includeFragments`: opt-in string and rich capture of a define.
+ * - `include`: render a define as a value of the engine's output type, opt-in via `funcs`.
  * - Provenance: `marked` / `unmarked` / Marked, the carrier a func returns to mark its
  *   call (reported through EngineConfig.emitted / decided).
  *
@@ -49,13 +49,14 @@ export {
   type EngineConfig,
   type FuncMap,
   type MissingKeyOption,
+  type OutputComposition,
   type ReferencedArg,
   type ReferencedCall,
   type ReferencedLiteral,
   Template,
   type TemplateFunc,
 } from "./evaluator/evaluator.js";
-export { include, includeFragments } from "./evaluator/include.js";
+export { include } from "./evaluator/include.js";
 export { type Marked, marked, unmarked } from "./evaluator/marks.js";
 export { Defines } from "./parser/parser.js";
 export { sprigConversions } from "./sprig/conversions/index.js";

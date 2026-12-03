@@ -1,7 +1,9 @@
-import { empty } from "../defaults/empty.js";
+import { truthSensitive } from "../../evaluator/truthy.js";
 
 /** `compact list` — drop empty values per sprig's `empty` rules. */
 // [LAW:single-enforcer] The "list" gate validates array-ness.
-export function compact(list: unknown[]): unknown[] {
-  return list.filter((v) => !empty(v));
-}
+export const compact = truthSensitive(
+  (truth) =>
+    (list: unknown[]): unknown[] =>
+      list.filter(truth),
+);

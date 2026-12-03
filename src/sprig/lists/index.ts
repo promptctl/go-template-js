@@ -77,7 +77,7 @@ export function sprigLists(): FuncMap {
       argTypes: ["value", "list"],
       arity: { kind: "exact" },
     },
-    compact: { fn: (l) => compact(l as unknown[]), argTypes: ["list"], arity: { kind: "exact" } },
+    compact: { fn: compact, argTypes: ["list"], arity: { kind: "exact" } },
     // Go: `slice(list interface{}, indices ...interface{})` — one
     // required list and any number of indices, so `slice .l 1` and
     // `slice .l` are both legal. Declaring three fixed slots would make
@@ -144,13 +144,13 @@ export function sprigLists(): FuncMap {
       arity: { kind: "variadic" },
     },
     all: {
-      fn: (...a) => all(...a),
+      fn: all,
       argTypes: ["truthy"],
       arity: { kind: "variadic" },
       returnType: "bool",
     },
     any: {
-      fn: (...a) => any(...a),
+      fn: any,
       argTypes: ["truthy"],
       arity: { kind: "variadic" },
       returnType: "bool",
