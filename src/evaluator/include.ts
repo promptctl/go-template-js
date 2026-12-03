@@ -33,46 +33,7 @@ export const include: TemplateFunc = {
   returnType: "string",
 };
 
-const renderFragments = (): never => {
-  throw new Error("includeFragments was called outside the evaluator's dispatch");
-};
-
-/** Capture a define for replay as its original output fragments. */
-export const includeFragments: TemplateFunc = {
-  ...include,
-  fn: renderFragments,
-  returnType: "value",
-};
-
-export function includeKind(fn: TemplateFunc): "text" | "fragments" | undefined {
-  if (fn.fn === render) return "text";
-  if (fn.fn === renderFragments) return "fragments";
-  return undefined;
-}
-
-// [LAW:single-enforcer] A host may load two copies of this package. Both
-// must recognize a capture before asking their own fragment predicate.
-const captureText = Symbol.for("@promptctl/go-template-js/captureText");
-
-export function isCapturedText(value: unknown): value is CapturedText {
-  if (typeof value !== "object" || value === null) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype !== null && Object.hasOwn(prototype, captureText);
-}
-
-/** A capture's visible label is its Stringer view and determines its truth. */
-export class CapturedText {
-  readonly #text: string;
-
-  constructor(text: string) {
-    this.#text = text;
-  }
-
-  get [captureText](): string {
-    return this.#text;
-  }
-
-  toString(): string {
-    return this[captureText];
-  }
+/** True iff `fn` is `include`, under whatever name or copy it was registered. */
+export function isInclude(fn: TemplateFunc): boolean {
+  return fn.fn === render;
 }
