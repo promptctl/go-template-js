@@ -257,7 +257,7 @@ export type ArgType = (typeof ARG_TYPES)[number];
  * genuinely unrelated.
  *
  * [LAW:one-type-per-behavior] The three kinds are exactly the three
- * slot-lookup rules, so `makeSlotLookup` switches on this union and
+ * slot-lookup rules, so `makeSlotIndex` switches on this union and
  * nothing else. Folding the former `argTypePattern` field in here is
  * what makes "exact yet alternating" unrepresentable rather than merely
  * unused.
@@ -1628,7 +1628,10 @@ export class Engine<T> {
     let inputs = newReads();
     let value: unknown;
     // The merge runs on every path, so a pipe that throws still hands
-    // `read` what it had consumed when it failed.
+    // `read` what it had consumed when it failed. A piped value joins only
+    // once a call admits it, so a static refusal (an unknown func, a
+    // primary given a piped value, a wrong count) reports none of the
+    // marks it carried: no mark can clear those errors.
     try {
       value = this.evalCommand(pipe.cmds[0] as CommandNode, scope, ctx, NO_PIPE, inputs);
       for (let i = 1; i < pipe.cmds.length; i++) {
