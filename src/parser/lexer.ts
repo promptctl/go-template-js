@@ -88,11 +88,12 @@ const KEYWORDS = new Map<string, TokenType>([
  * derived mechanically: `<left>-` opens with-trim and `-<right>` closes
  * with-trim, matching Go's `text/template`.
  *
- * [LAW:types-are-the-program] Both sides are required if specified —
- * neither may be empty. This is a stronger theorem than Go's API
- * (which lets one side default while the other is set) and forbids
- * the half-configured state that would otherwise have to be defended
- * against at every internal use site.
+ * [LAW:types-are-the-program] Both sides are required if specified.
+ * This is a stronger theorem than Go's API (which lets one side default
+ * while the other is set) and forbids the half-configured state that
+ * would otherwise have to be defended against at every internal use
+ * site. Non-emptiness is not in the type: the engine's config boundary
+ * (`validateDelims` in src/evaluator/evaluator.ts) refuses an empty side.
  */
 export interface Delims {
   readonly left: string;

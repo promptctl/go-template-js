@@ -1,1 +1,1 @@
-{{ "plain run with no escape at all" }}|{{ "n\nt\tr\rbs\\dq\"a\ab\bf\fv\v" }}|{{ "oct \101\060\177 hex \x41\x7e" }}|{{ "u é世 U \U0001F600\U00000041" }}|{{ "\x41" }}|{{ "" }}|{{ "tail escape\n" }}
+{{ "plain run with no escape at all" }}|{{ "n\nt\tr\rbs\\dq\"a\ab\bf\fv\v" }}|{{ "oct \101\060\177 hex \x41\x7e" }}|{{ "u \u00e9\u4E16 é世 U \U0001F600\U00000041" }}|{{ "\x41" }}|{{ "bytes \xc3\xbf \303\277 \xe2\x9c\x93 \xF0\x9F\x98\x80 \xc3\xa9\u00e9" }}|{{ "" }}|{{ "tail escape\n" }}

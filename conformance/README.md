@@ -18,7 +18,7 @@ conformance/
         ├── config.json              Per-fixture engine config (optional; e.g. delims override)
         ├── expected.txt             Reference output (regenerated, do not edit by hand)
         └── expected-go-error.txt    Reference refusal message, for a template Go
-                                     declines to execute (regenerated; create it
+                                     declines to parse or execute (regenerated; create it
                                      empty to declare the fixture, never fill it in)
 ```
 

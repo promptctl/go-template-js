@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Node, NodeType } from "./ast.js";
+import { ParseError } from "./errors.js";
 import { lookupDefine, parse } from "./parser.js";
 import { stringify } from "./stringify.js";
 
@@ -263,6 +264,27 @@ describe("parse — literals", () => {
     const s = action.pipe.cmds[0]?.args[0];
     if (s?.type !== "String") throw new Error("expected String");
     expect(s.value).toBe("a\nb\tc");
+  });
+
+  // Go renders these as raw bytes that are not UTF-8; a JS string cannot hold
+  // them, so the engine refuses rather than render something else.
+  it.each([
+    ['"\\xff"', "a byte no UTF-8 sequence starts with"],
+    ['"\\xc3"', "a lead byte with no continuation"],
+    ['"\\xc3\\u00bf"', "a lead byte followed by a rune escape's own bytes"],
+    ['"\\303é"', "a lead byte followed by literal text"],
+  ])("refuses %s (%s)", (literal) => {
+    let err: unknown;
+    try {
+      parse(`{{ ${literal} }}`);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ParseError);
+    expect((err as ParseError).message).toBe(
+      `string literal ${literal} is not valid UTF-8: its \\x and octal escapes name bytes a JavaScript string cannot hold`,
+    );
+    expect((err as ParseError).pos).toEqual({ line: 1, column: 4, offset: 3 });
   });
 
   it("preserves raw string content verbatim", () => {

@@ -41,6 +41,7 @@ import type {
 } from "./ast.js";
 import { ParseError } from "./errors.js";
 import { type Delims, Lexer, type Token, type TokenType } from "./lexer.js";
+import { unquote, unquoteChar } from "./literal.js";
 import type { Pos } from "./pos.js";
 
 // ---------------------------------------------------------------------------
@@ -538,7 +539,7 @@ class Parser {
         found: tokenLabel(t),
       });
     }
-    return decodeStringLiteral(t.value, t.pos, this.source);
+    return unquote(t, this.source);
   }
 
   // -------------------------------------------------------------------
@@ -643,7 +644,7 @@ class Parser {
           type: "String",
           pos: t.pos,
           raw: t.value,
-          value: decodeStringLiteral(t.value, t.pos, this.source),
+          value: unquote(t, this.source),
         } satisfies StringNode;
       case "Number":
         return numberFromToken(t);
@@ -783,7 +784,7 @@ function numberFromToken(t: Token): NumberNode {
 }
 
 function runeNumberFromToken(t: Token, source: string): NumberNode {
-  const inner = decodeRuneLiteral(t.value, t.pos, source);
+  const inner = unquoteChar(t, source);
   return {
     type: "Number",
     pos: t.pos,
@@ -811,95 +812,4 @@ function parseIntegerLiteral(text: string): bigint {
 
 function parseFloatLiteral(text: string): number {
   return Number(text);
-}
-
-function decodeStringLiteral(raw: string, pos: Pos, source: string): string {
-  if (raw.startsWith("`")) {
-    return raw.slice(1, -1);
-  }
-  // Interpreted string: the runs between escapes are slices of the source and
-  // each escape is its decoded text; one join flattens them. Appending char by
-  // char (`out += c`) would leave V8 a cons-string (rope) node per character,
-  // retained for the parsed template's lifetime.
-  const close = raw.length - 1;
-  const chunks: string[] = [];
-  let i = 1;
-  for (let slash = raw.indexOf("\\", i); slash !== -1; slash = raw.indexOf("\\", i)) {
-    chunks.push(raw.slice(i, slash));
-    const escape = decodeEscape(raw, slash + 1, pos, source);
-    chunks.push(escape.text);
-    i = escape.next;
-  }
-  chunks.push(raw.slice(i, close));
-  return chunks.join("");
-}
-
-// One decoded escape: its text, and the index of the first character after it.
-interface Escape {
-  readonly text: string;
-  readonly next: number;
-}
-
-// Decodes the escape whose letter sits at raw[at], just past its backslash.
-type EscapeDecoder = (raw: string, at: number) => Escape;
-
-// A single-letter escape standing for one fixed character.
-const letterEscape =
-  (text: string): EscapeDecoder =>
-  (_raw, at) => ({ text, next: at + 1 });
-
-// A numeric escape: `width` digits in `radix` starting `offset` past the
-// letter, naming one code point. Octal's letter is its own first digit.
-const codePointEscape =
-  (offset: number, width: number, radix: number): EscapeDecoder =>
-  (raw, at) => {
-    const start = at + offset;
-    const end = start + width;
-    return { text: String.fromCodePoint(Number.parseInt(raw.slice(start, end), radix)), next: end };
-  };
-
-const octalEscape = codePointEscape(0, 3, 8);
-
-// Go's escape sequences in an interpreted string literal, by the letter after
-// the backslash.
-const ESCAPES: ReadonlyMap<string, EscapeDecoder> = new Map([
-  ["n", letterEscape("\n")],
-  ["t", letterEscape("\t")],
-  ["r", letterEscape("\r")],
-  ["\\", letterEscape("\\")],
-  ['"', letterEscape('"')],
-  ["'", letterEscape("'")],
-  ["a", letterEscape("\x07")],
-  ["b", letterEscape("\b")],
-  ["f", letterEscape("\f")],
-  ["v", letterEscape("\v")],
-  ...[..."01234567"].map((digit): [string, EscapeDecoder] => [digit, octalEscape]),
-  ["x", codePointEscape(1, 2, 16)],
-  ["u", codePointEscape(1, 4, 16)],
-  ["U", codePointEscape(1, 8, 16)],
-]);
-
-function decodeEscape(raw: string, at: number, pos: Pos, source: string): Escape {
-  const letter = raw.charAt(at);
-  const decode = ESCAPES.get(letter);
-  if (decode === undefined) {
-    throw new ParseError(`bad escape sequence \\${letter}`, pos, {
-      expected: "valid escape sequence",
-      found: `\\${letter}`,
-      source,
-    });
-  }
-  return decode(raw, at);
-}
-
-function decodeRuneLiteral(raw: string, pos: Pos, source: string): number {
-  // raw is `'x'` — slice the inner content and reuse the string decoder
-  // by wrapping in double quotes (after escaping a literal `"`).
-  const inner = raw.slice(1, -1);
-  const escaped = inner.replace(/"/g, '\\"');
-  const decoded = decodeStringLiteral(`"${escaped}"`, pos, source);
-  if (decoded.length === 0) {
-    throw new ParseError("empty rune literal", pos, { source });
-  }
-  return decoded.codePointAt(0) ?? 0;
 }
