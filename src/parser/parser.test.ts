@@ -186,7 +186,28 @@ describe("parse — control flow", () => {
 describe("parse — sub-templates", () => {
   it('parses {{template "name"}} without args', () => {
     const { root } = parse('{{ template "footer" }}');
-    expect(root.nodes[0]).toMatchObject({ type: "Template", name: "footer" });
+    expect(root.nodes[0]).toMatchObject({
+      type: "Template",
+      name: { type: "String", raw: '"footer"', value: "footer" },
+    });
+  });
+
+  // Offsets index the JS string, so a span computed from them slices out
+  // exactly what was written even past text outside the BMP.
+  it("places a template or block name, and a chain's fields, where they were written", () => {
+    const source = 'é🎉日本{{template "f\x6fo"}}{{block `b` .}}{{end}}{{(.).x.y}}';
+    const { root } = parse(source);
+    const [, template, block, action] = root.nodes;
+    if (template?.type !== "Template" || block?.type !== "Block" || action?.type !== "Action") {
+      throw new Error("expected Template, Block, Action");
+    }
+    const at = (offset: number, text: string) => source.slice(offset, offset + text.length);
+    expect(at(template.name.pos.offset, template.name.raw)).toBe('"f\x6fo"');
+    expect(template.name.value).toBe("foo");
+    expect(at(block.name.pos.offset, block.name.raw)).toBe("`b`");
+    const chain = action.pipe.cmds[0]?.args[0];
+    if (chain?.type !== "Chain") throw new Error("expected Chain");
+    expect(at(chain.fieldsPos.offset, ".x.y")).toBe(".x.y");
   });
 
   it('parses {{template "name" .}} with pipeline', () => {

@@ -1,7 +1,10 @@
 /**
  * Internal lazy-func registry.
  *
- * `and` / `or` short-circuit by receiving thunks instead of values. The
+ * `and` / `or` short-circuit by receiving thunks instead of values. A lazy
+ * func calls its thunks in order and stops where it likes, so the first is
+ * always called and each later one only if every one before it was; static
+ * introspection (src/analysis/bodies.ts) traces their operands so. The
  * dispatcher needs to know which funcs want thunks, but the public
  * `TemplateFunc` interface must not advertise (or admit) a way for
  * consumer code to opt in — only the builtins module does that.

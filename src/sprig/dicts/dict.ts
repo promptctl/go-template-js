@@ -10,7 +10,7 @@
  * matches Go sprig.
  */
 
-import type { ReferencedArg, ReferencedLiteral } from "../../evaluator/evaluator.js";
+import type { ReferencedArg, ReferencedLiteral } from "../../analysis/referenced.js";
 
 export function dict(...kvs: unknown[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};

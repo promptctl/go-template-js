@@ -17,6 +17,17 @@
  */
 
 import {
+  type CallClass,
+  type ClassifyCommand,
+  type TemplateBody,
+  templateBodies,
+} from "../analysis/bodies.js";
+import {
+  collectReferencedCalls,
+  collectReferencedFunctions,
+  type ReferencedCall,
+} from "../analysis/referenced.js";
+import {
   type ArgCount,
   ArgCountError,
   EvalError,
@@ -30,13 +41,16 @@ import {
 } from "../errors.js";
 import {
   assertNever,
+  type BlockNode,
   type CommandNode,
   type ListNode,
   type Node,
   type PipeNode,
+  type TemplateNode,
   type VariableNode,
 } from "../parser/ast.js";
 import type { Delims } from "../parser/lexer.js";
+import { numberValue } from "../parser/literal.js";
 import {
   type DefineEntry,
   type Defines,
@@ -45,7 +59,15 @@ import {
   parse as parseSource,
 } from "../parser/parser.js";
 import type { Pos } from "../parser/pos.js";
-import { walk } from "../parser/walk.js";
+import { assignedIn } from "../parser/walk.js";
+import {
+  assignVar,
+  constructFrame,
+  declareVar,
+  lookupVar,
+  pushScope,
+  rootScope,
+} from "../scope.js";
 import { MISSING, walkFieldChain } from "./access.js";
 import {
   defaultBuiltins,
@@ -76,16 +98,7 @@ import {
   unionMarks,
   withArm,
 } from "./marks.js";
-import {
-  assignVar,
-  type Binding,
-  declareVar,
-  lookupVar,
-  markVar,
-  pushScope,
-  rootScope,
-  type Scope,
-} from "./scope.js";
+import { type Binding, markVar, type Scope } from "./scope.js";
 import { bindTruth, isTruthy } from "./truthy.js";
 
 // ---------------------------------------------------------------------------
@@ -591,6 +604,16 @@ function parseRegistrations(funcs: FuncMap): ReadonlyMap<string, Callee> {
           `it, so a negative or non-finite minimum would disable the lower bound`,
       );
     }
+    // `include` renders the define its first operand names with its second
+    // as data, so a registration that admits any other count could only
+    // render with a missing name or data.
+    if (isInclude(fn) && (fn.arity.kind !== "exact" || fn.argTypes.length !== 2)) {
+      throw new Error(
+        `EngineConfig.funcs.${name}: include takes exactly two arguments, the define's ` +
+          `name and its data; register it with { kind: "exact" } arity and two argTypes, ` +
+          `as exported`,
+      );
+    }
     callees.set(name, toCallee(fn, slots));
   }
   return callees;
@@ -758,13 +781,41 @@ interface EngineConfigFields<T> extends Partial<OutputComposition<T>> {
   readonly decided?: (marks: ReadonlySet<unknown>) => void;
 }
 
-// Per-evaluate context. Threaded through every internal method.
 // The bodies a control construct chooses among.
 interface Arms {
   readonly list: ListNode;
   readonly elseList?: ListNode;
 }
 
+// What a command does, decided before any operand is evaluated.
+type Dispatch = { readonly kind: "primary" } | FuncDispatch;
+type FuncDispatch = AdmittedCall | { readonly kind: "refused"; readonly refusal: Refusal };
+interface AdmittedCall {
+  readonly kind: "call";
+  readonly name: string;
+  readonly callee: Callee;
+  readonly roleOf: RoleOf;
+}
+// Why Go refuses a command before evaluating any operand.
+type Refusal =
+  | { readonly kind: "notAFunction"; readonly headType: Node["type"] }
+  | { readonly kind: "funcNotFound"; readonly name: string }
+  | {
+      readonly kind: "argCount";
+      readonly name: string;
+      readonly spec: ArgSpec;
+      readonly operandCount: number;
+    };
+const PRIMARY: Dispatch = { kind: "primary" };
+
+// [LAW:single-enforcer] How an admitted call runs: `include` renders a
+// define, a lazy func takes its operands as thunks, any other takes values.
+function callMode(fn: TemplateFunc): Extract<CallClass, "eager" | "lazy" | "include"> {
+  if (isInclude(fn)) return "include";
+  return isLazy(fn) ? "lazy" : "eager";
+}
+
+// Per-evaluate context. Threaded through every internal method.
 interface EvalContext<T> {
   // Where a fragment goes once produced. The root evaluation's sink
   // pushes through `emitted` onto the output; `include`'s sink captures
@@ -830,108 +881,45 @@ const notDefined = (name: string): string => `template ${JSON.stringify(name)} i
 // callable factory for Template. Captured from the static block below
 // so that Engine (and only Engine) can construct Templates without
 // exposing the parsed AST shape on the public type surface.
-let internalCreateTemplate: <U>(
-  source: string,
-  evaluate: (scope: unknown) => U[],
-  evaluateDefine: (name: string, scope: unknown) => U[],
-  defines: Defines,
-  referencedFunctions: ReadonlySet<string>,
-  referencedCalls: readonly ReferencedCall[],
-) => Template<U>;
+let internalCreateTemplate: <U>(parts: TemplateParts<U>) => Template<U>;
 
-// [LAW:types-are-the-program] One command-head call site projected to the facts
-// a static consumer can act on: the callee name and its positional arguments,
-// with each LITERAL string argument decoded and every non-literal argument
-// (field, pipeline, bool, number, …) reported as `null` so positions are
-// preserved. This is the argument-aware companion to `referencedFunctions`:
-// where that answers "is X called?", this answers "with what literal strings?".
-export interface ReferencedCall {
-  /** The function name at the head of the command. */
-  readonly name: string;
-  /**
-   * The positional arguments after the head. A literal string argument is its
-   * decoded value; any non-string-literal argument is `null` (its value is only
-   * known at evaluation time). Indices match the call site, so `args[0]` is the
-   * first argument regardless of the kinds in between.
-   *
-   * [LAW:one-source-of-truth] A derived view of {@link argExprs} — the
-   * string-literal projection kept for consumers that only read literal
-   * string slots. `args[i]` is `argExprs[i].value` when that is a literal
-   * string, `null` otherwise.
-   */
-  readonly args: readonly (string | null)[];
-  /**
-   * The positional arguments after the head, each statically projected to a
-   * {@link ReferencedArg}. Indices match the call site (`argExprs[0]` is the
-   * first argument), and `argExprs.length === args.length`.
-   */
-  readonly argExprs: readonly ReferencedArg[];
+// What a parse hands its Template: the source, the closures over the AST
+// that evaluate and inspect it, and the static facts computed once from it.
+interface TemplateParts<T> {
+  readonly source: string;
+  readonly evaluate: (scope: unknown) => T[];
+  readonly evaluateDefine: (name: string, scope: unknown) => T[];
+  readonly defines: Defines;
+  // [LAW:types-are-the-program] The FuncMap names this template references,
+  // computed ONCE from the parsed AST. A name here is a function the template
+  // *can* call (it is the head of some command, or appears as a
+  // function-valued argument); whether a given evaluation reaches it is a
+  // runtime question this static fact does not answer.
+  readonly referencedFunctions: ReadonlySet<string>;
+  // [LAW:types-are-the-program] Every command-head call with its literal
+  // args, computed ONCE from the same parsed AST. Its names are the
+  // command heads among `referencedFunctions`, which also holds a func
+  // named only as an argument (`{{call .x f}}`).
+  readonly referencedCalls: readonly ReferencedCall[];
+  // Traced on each call, never retained: a template holds no analysis of the
+  // inherited bodies it shares with every other template parsed against the
+  // same set.
+  readonly bodies: () => readonly TemplateBody[];
 }
 
-/**
- * A scalar value statically decodable from a literal argument node. Numbers
- * carry the same JS value evaluation would produce (safe ints as `number`,
- * larger ints as `bigint`); `null` is the projection of the `nil` literal.
- */
-export type ReferencedLiteral = string | number | bigint | boolean | null;
-
-// [LAW:types-are-the-program] The total static projection of one call
-// argument. Three shapes cover the whole grammar: a literal scalar whose
-// value is known at parse time; a nested call `(f a b …)` projected
-// recursively so a consumer can read e.g. `(dict "k" "v")` option args
-// without evaluating; and `dynamic` for everything whose value only exists
-// at eval time (fields, variables, pipelines, function-valued idents, …).
-// A value is never guessed: anything not provably literal is `dynamic`
-// [LAW:no-silent-failure].
-export type ReferencedArg =
-  | { readonly kind: "literal"; readonly value: ReferencedLiteral }
-  | { readonly kind: "call"; readonly name: string; readonly args: readonly ReferencedArg[] }
-  | { readonly kind: "dynamic" };
-
 export class Template<T> {
-  readonly source: string;
-  private readonly _evaluate: (scope: unknown) => T[];
-  private readonly _evaluateDefine: (name: string, scope: unknown) => T[];
-  private readonly _defines: Defines;
-  // [LAW:types-are-the-program] The set of FuncMap names this template
-  // references, computed ONCE from the parsed AST at construction. A name here
-  // is a function the template *can* call (it is the head of some command, or
-  // appears as a function-valued argument); whether a given evaluation reaches
-  // it is a runtime question this static fact does not answer. Frozen so the
-  // exposed set cannot be mutated by a caller.
-  private readonly _referencedFunctions: ReadonlySet<string>;
-  // [LAW:types-are-the-program] Every command-head call with its literal string
-  // args, computed ONCE from the same parsed AST. A superset of the information
-  // in `_referencedFunctions` (every call's name is also a referenced function),
-  // exposed separately so the cheaper name-only query stays a `Set`.
-  private readonly _referencedCalls: readonly ReferencedCall[];
+  readonly #parts: TemplateParts<T>;
 
-  private constructor(
-    source: string,
-    evaluate: (scope: unknown) => T[],
-    evaluateDefine: (name: string, scope: unknown) => T[],
-    defines: Defines,
-    referencedFunctions: ReadonlySet<string>,
-    referencedCalls: readonly ReferencedCall[],
-  ) {
-    this.source = source;
-    this._evaluate = evaluate;
-    this._evaluateDefine = evaluateDefine;
-    this._defines = defines;
-    this._referencedFunctions = referencedFunctions;
-    this._referencedCalls = referencedCalls;
+  private constructor(parts: TemplateParts<T>) {
+    this.#parts = parts;
+  }
+
+  get source(): string {
+    return this.#parts.source;
   }
 
   static {
-    internalCreateTemplate = <U>(
-      source: string,
-      evaluate: (scope: unknown) => U[],
-      evaluateDefine: (name: string, scope: unknown) => U[],
-      defines: Defines,
-      referencedFunctions: ReadonlySet<string>,
-      referencedCalls: readonly ReferencedCall[],
-    ) =>
-      new Template(source, evaluate, evaluateDefine, defines, referencedFunctions, referencedCalls);
+    internalCreateTemplate = (parts) => new Template(parts);
   }
 
   /**
@@ -944,11 +932,11 @@ export class Template<T> {
    * part of the public surface.
    */
   defines(): Defines {
-    return this._defines;
+    return this.#parts.defines;
   }
 
   evaluate(scope: unknown): T[] {
-    return this._evaluate(scope);
+    return this.#parts.evaluate(scope);
   }
 
   /**
@@ -958,7 +946,7 @@ export class Template<T> {
    * {@link evaluate} produces, through the same `emitted` / `decided` hooks.
    */
   evaluateDefine(name: string, scope: unknown): T[] {
-    return this._evaluateDefine(name, scope);
+    return this.#parts.evaluateDefine(name, scope);
   }
 
   /**
@@ -980,7 +968,7 @@ export class Template<T> {
    * a referenced name regardless of who registered it.
    */
   referencedFunctions(): ReadonlySet<string> {
-    return this._referencedFunctions;
+    return this.#parts.referencedFunctions;
   }
 
   /**
@@ -1001,96 +989,42 @@ export class Template<T> {
    * names still appear in {@link referencedFunctions}.
    */
   referencedCalls(): readonly ReferencedCall[] {
-    return this._referencedCalls;
+    return this.#parts.referencedCalls;
   }
-}
 
-// [LAW:single-enforcer] The one place "which functions does this AST reference"
-// is computed — a single preorder walk (the shared traversal helper) over the
-// root body and every `{{ define }}` body. In go-template's grammar every
-// IdentifierNode names a function (bare `true`/`nil`/numbers parse to their own
-// node kinds), whether it is a command head (`{{ f x }}`) or a function-valued
-// argument (`{{ call .x f }}`), so collecting every Identifier is exactly the
-// set of referenced functions — no positional special-casing.
-function collectReferencedFunctions(parsed: ParseResult): ReadonlySet<string> {
-  const names = new Set<string>();
-  const collect = (root: Node): void => {
-    walk(root, (node) => {
-      if (node.type === "Identifier") names.add(node.ident);
-    });
-  };
-  collect(parsed.root);
-  for (const entry of parsed.ownDefines.values()) collect(entry.list);
-  return names;
-}
-
-const DYNAMIC_ARG: ReferencedArg = { kind: "dynamic" };
-
-// [LAW:single-enforcer] The one place an argument node becomes a
-// ReferencedArg. Literal leaves decode to the SAME JS value evaluation
-// produces — strings/bools directly, numbers via the shared `numberValue`
-// (complex literals have no scalar carrier, so they stay `dynamic` rather
-// than invent one), `nil` as `null`. A parenthesised argument parses as a
-// PipeNode; only the trivial pipe — no declarations, exactly one command,
-// an Identifier head — is a statically readable nested call `(f a b …)`,
-// projected recursively. Every other shape is an eval-time value: `dynamic`.
-function projectArg(node: Node): ReferencedArg {
-  switch (node.type) {
-    case "String":
-      return { kind: "literal", value: node.value };
-    case "Bool":
-      return { kind: "literal", value: node.value };
-    case "Nil":
-      return { kind: "literal", value: null };
-    case "Number": {
-      const value = numberValue(node);
-      return typeof value === "number" || typeof value === "bigint"
-        ? { kind: "literal", value }
-        : DYNAMIC_ARG;
-    }
-    case "Pipe": {
-      if (node.decls.length !== 0 || node.cmds.length !== 1) return DYNAMIC_ARG;
-      const cmd = node.cmds[0];
-      if (cmd === undefined) return DYNAMIC_ARG;
-      const head = cmd.args[0];
-      if (head === undefined || head.type !== "Identifier") return DYNAMIC_ARG;
-      return { kind: "call", name: head.ident, args: cmd.args.slice(1).map(projectArg) };
-    }
-    default:
-      return DYNAMIC_ARG;
+  /**
+   * Every body this template can render — the entry point (`name: null`),
+   * then each define it can invoke, nearest first: its own in source order,
+   * then each inherited set's — with the calls each makes and the field
+   * chains each applies, as the evaluator would see them.
+   *
+   * Each body is traced with its own data as the root, so a call's `data`
+   * and a reference's `receiver` are `{ kind: "data", path }` relative to the
+   * data that body was invoked with; composing a call's `data` with the
+   * invoked body's paths follows data from the entry point through every
+   * `template` / `block` / `include`. Data is traced through grouping, pipes
+   * and variables; where only evaluation can tell (a function's result, a
+   * `range` element, a variable that differs between the paths reaching it)
+   * the value is `unknown`.
+   *
+   * Which funcs are `include`, which short-circuit, and which counts each
+   * accepts are this template's engine's, so inherited bodies are traced as
+   * this engine would run them. Each body reports what some run of it can
+   * reach: a path ends where evaluation would stop on it — a refusal (an
+   * unknown func, a count it does not accept, a name no define or variable
+   * holds), a `{{break}}`, a `{{continue}}` — and nothing past that point on
+   * it is reported. A `{{block}}` whose name a define already holds never
+   * runs its own body, which is not reported.
+   *
+   * Like {@link referencedCalls} this is a STATIC fact: nothing is evaluated
+   * and no func is called. It is traced on each call and not retained, so
+   * cache the result if you read it repeatedly. Spans index the body's own
+   * `source` (an inherited body's is the source that declared it), as
+   * JavaScript strings count: `source.slice(span.start, span.end)`.
+   */
+  bodies(): readonly TemplateBody[] {
+    return this.#parts.bodies();
   }
-}
-
-// [LAW:single-enforcer] The one place "which command-head calls, with what
-// literal args" is computed — the same preorder walk as
-// `collectReferencedFunctions`, over the root body and every `{{ define }}`. A
-// CommandNode whose first arg is an Identifier is a call of that function; the
-// remaining args are projected via `projectArg`, preserving positions, and the
-// legacy string-only `args` view is derived from that projection
-// [LAW:one-source-of-truth]. Pipeline stages (`{{ x | f }}`) parse as Commands
-// too, so `f` is reported with the args written at its own stage (the piped
-// value is prepended at eval and is not an AST argument) — consistent with how
-// the head/args split is defined here.
-function collectReferencedCalls(parsed: ParseResult): readonly ReferencedCall[] {
-  const calls: ReferencedCall[] = [];
-  const collect = (root: Node): void => {
-    walk(root, (node) => {
-      if (node.type !== "Command") return;
-      const head = node.args[0];
-      if (head === undefined || head.type !== "Identifier") return;
-      const argExprs = node.args.slice(1).map(projectArg);
-      calls.push({
-        name: head.ident,
-        args: argExprs.map((arg) =>
-          arg.kind === "literal" && typeof arg.value === "string" ? arg.value : null,
-        ),
-        argExprs,
-      });
-    });
-  };
-  collect(parsed.root);
-  for (const entry of parsed.ownDefines.values()) collect(entry.list);
-  return calls;
 }
 
 export class Engine<T> {
@@ -1107,6 +1041,12 @@ export class Engine<T> {
   // a Map, so a name that is not registered — `constructor` included — is
   // absent rather than an `Object.prototype` member.
   private readonly funcs: ReadonlyMap<string, Callee>;
+  // [LAW:one-source-of-truth] How `bodies()` reads a command: the
+  // evaluator's own dispatch, asked without evaluating anything.
+  private readonly classifyCommand: ClassifyCommand = (head, operandCount) => {
+    const dispatch = this.dispatch(head, operandCount);
+    return dispatch.kind === "call" ? callMode(dispatch.callee.fn) : dispatch.kind;
+  };
   // [LAW:single-enforcer] One field, consulted only at `resolveFieldChain`.
   // [LAW:one-source-of-truth] Default is `"default"` so the engine
   // matches Go's `text/template` default ("missingkey=default" /
@@ -1196,11 +1136,11 @@ export class Engine<T> {
    */
   parse(source: string, inherit?: Defines): Template<T> {
     const parsed = parseSource(source, this.delims, inherit);
-    return internalCreateTemplate(
-      parsed.source,
-      (scope) =>
+    return internalCreateTemplate({
+      source: parsed.source,
+      evaluate: (scope) =>
         this.evalParsed(parsed, scope, (root, ctx) => this.evalList(parsed.root, root, ctx)),
-      (name, scope) => {
+      evaluateDefine: (name, scope) => {
         // The call is the host's, at no place in any source. A name it
         // cannot find is the host's mistake, as Go's ExecuteTemplate returns
         // a plain error; the define itself runs as if called from its own
@@ -1214,10 +1154,11 @@ export class Engine<T> {
           }),
         );
       },
-      parsed.defines,
-      collectReferencedFunctions(parsed),
-      collectReferencedCalls(parsed),
-    );
+      defines: parsed.defines,
+      referencedFunctions: collectReferencedFunctions(parsed),
+      referencedCalls: collectReferencedCalls(parsed),
+      bodies: () => templateBodies(parsed, this.classifyCommand),
+    });
   }
 
   /**
@@ -1439,14 +1380,10 @@ export class Engine<T> {
     }
   }
 
-  private evalTemplateInvoke(
-    node: { name: string; pipe?: PipeNode; pos: Pos },
-    scope: Scope,
-    ctx: EvalContext<T>,
-  ): void {
-    const entry = this.definedEntry(node.name, node.pos, ctx);
+  private evalTemplateInvoke(node: TemplateNode, scope: Scope, ctx: EvalContext<T>): void {
+    const entry = this.definedEntry(node.name.value, node.pos, ctx);
     const dot = this.invocationDot(node.pipe, scope, ctx);
-    this.renderDefine(node.name, entry, dot, node.pos, ctx);
+    this.renderDefine(node.name.value, entry, dot, node.pos, ctx);
   }
 
   // [LAW:single-enforcer] The one lookup a by-name render inside a template
@@ -1540,17 +1477,12 @@ export class Engine<T> {
     return this.concat(parts);
   }
 
-  private evalBlock(
-    node: { name: string; pipe: PipeNode; list: ListNode; pos: Pos },
-    scope: Scope,
-    ctx: EvalContext<T>,
-  ): void {
-    // A block invokes the same-named template if one is registered (or
-    // that registration came from the block itself at parse time).
-    // The dot for the block body is the pipe's value when present.
+  // A block invokes the define of its name, which the parser registered
+  // from the block's own body unless a define already held the name.
+  private evalBlock(node: BlockNode, scope: Scope, ctx: EvalContext<T>): void {
     const dot = this.invocationDot(node.pipe, scope, ctx);
-    const entry = lookupDefine(ctx.defines, node.name) ?? { list: node.list, source: ctx.source };
-    this.renderDefine(node.name, entry, dot, node.pos, ctx);
+    const entry = this.definedEntry(node.name.value, node.pos, ctx);
+    this.renderDefine(node.name.value, entry, dot, node.pos, ctx);
   }
 
   // [LAW:single-enforcer] The one place a control pipe's marks are
@@ -1563,22 +1495,17 @@ export class Engine<T> {
     // depends on every mark its pipe read, style ones included.
     const marks = unionMarks(ctx.marks, allMarks(reads));
     ctx.decided(marks);
-    for (const name of this.assignedIn(arms)) markVar(frame, name, marks);
+    for (const name of this.assignedInArms(arms)) markVar(frame, name, marks);
     return { ...ctx, marks };
   }
 
-  // The names any `=` in a construct's arms assigns, nested constructs
-  // included; fixed by the AST, so found once per construct.
-  private readonly assigned = new WeakMap<ListNode, readonly string[]>();
-  private assignedIn(arms: Arms): readonly string[] {
+  // The names any `=` in a construct's arms assigns; fixed by the AST, so
+  // found once per construct.
+  private readonly assigned = new WeakMap<ListNode, ReadonlySet<string>>();
+  private assignedInArms(arms: Arms): ReadonlySet<string> {
     const cached = this.assigned.get(arms.list);
     if (cached !== undefined) return cached;
-    const names = new Set<string>();
-    const collect = (n: Node): void => {
-      if (n.type === "Pipe" && n.isAssign) for (const d of n.decls) names.add(d.idents[0]);
-    };
-    for (const list of [arms.list, arms.elseList]) if (list) walk(list, collect);
-    const found = [...names];
+    const found = assignedIn(arms.elseList ? [arms.list, arms.elseList] : [arms.list]);
     this.assigned.set(arms.list, found);
     return found;
   }
@@ -1619,9 +1546,6 @@ export class Engine<T> {
   // depend on what its pipe consumed up to that call, not on what an
   // enclosing pipe read beside it.
   private evalPipe(pipe: PipeNode, scope: Scope, ctx: EvalContext<T>, reads: Reads): unknown {
-    if (pipe.cmds.length === 0) {
-      throw new EvalError("empty pipeline", pipe.pos, { source: ctx.source });
-    }
     // Each command collects into its own `Reads`, and takes in the one
     // before it with the piped value, through that argument's role; the
     // last one is what the pipe's value depends on.
@@ -1632,12 +1556,13 @@ export class Engine<T> {
     // once a call admits it, so a static refusal (an unknown func, a
     // primary given a piped value, a wrong count) reports none of the
     // marks it carried: no mark can clear those errors.
+    const [first, ...rest] = pipe.cmds;
     try {
-      value = this.evalCommand(pipe.cmds[0] as CommandNode, scope, ctx, NO_PIPE, inputs);
-      for (let i = 1; i < pipe.cmds.length; i++) {
+      value = this.evalCommand(first, scope, ctx, NO_PIPE, inputs);
+      for (const cmd of rest) {
         const piped = { kind: "value", value, provenance: inputs } as const;
         inputs = newReads();
-        value = this.evalCommand(pipe.cmds[i] as CommandNode, scope, ctx, piped, inputs);
+        value = this.evalCommand(cmd, scope, ctx, piped, inputs);
       }
     } finally {
       addProvenance(reads, inputs);
@@ -1679,38 +1604,64 @@ export class Engine<T> {
     piped: Piped,
     reads: Reads,
   ): unknown {
-    if (cmd.args.length === 0) {
-      throw new EvalError("empty command", cmd.pos, { source: ctx.source });
+    const [head, ...argNodes] = cmd.args;
+    const dispatch = this.dispatch(head, argNodes.length + (piped.kind === "value" ? 1 : 0));
+    switch (dispatch.kind) {
+      case "primary":
+        return this.evalPrimary(head, scope, ctx, reads);
+      case "call":
+        return this.call(dispatch, argNodes, piped, cmd.pos, scope, ctx, reads);
+      case "refused":
+        throw this.refusal(dispatch.refusal, cmd.pos, ctx);
     }
-    const head = cmd.args[0] as Node;
-    const callee = head.type === "Identifier" ? this.funcs.get(head.ident) : undefined;
-    if (head.type === "Identifier" && callee !== undefined) {
-      return this.call(head.ident, callee, cmd.args.slice(1), piped, cmd.pos, scope, ctx, reads);
-    }
-    if (head.type === "Identifier") throw this.funcNotFound(head.ident, head.pos, ctx);
-    // Go's `notAFunction`: a primary takes no argument, piped or written.
-    if (cmd.args.length > 1 || piped.kind === "value") {
-      throw new EvalError(
-        `cannot apply arguments to a ${head.type} primary; only functions take arguments`,
-        cmd.pos,
-        { source: ctx.source },
-      );
-    }
-    return this.evalPrimary(head, scope, ctx, reads);
   }
 
-  private funcNotFound(name: string, pos: Pos, ctx: EvalContext<T>): FuncNotFoundError {
-    return new FuncNotFoundError(name, pos, {
-      source: ctx.source,
-      available: [...this.funcs.keys()],
-    });
+  // [LAW:single-enforcer] The one decision of what a command does, made from
+  // its head and operand count before any operand is evaluated, as Go's
+  // `evalCommand` and `evalCall` make it: evaluation and static
+  // introspection (`classifyCommand`) both read it.
+  private dispatch(head: Node, operandCount: number): Dispatch {
+    if (head.type === "Identifier") return this.dispatchFunc(head.ident, operandCount);
+    // Go's `notAFunction`: a primary takes no operand, piped or written.
+    return operandCount === 0
+      ? PRIMARY
+      : { kind: "refused", refusal: { kind: "notAFunction", headType: head.type } };
   }
 
-  // A call of a registered func: a command head with its arguments and
-  // piped value, or a bare identifier operand with neither.
+  private dispatchFunc(name: string, operandCount: number): FuncDispatch {
+    const callee = this.funcs.get(name);
+    if (callee === undefined) return { kind: "refused", refusal: { kind: "funcNotFound", name } };
+    const roleOf = callee.admit(operandCount);
+    return roleOf === undefined
+      ? { kind: "refused", refusal: { kind: "argCount", name, spec: callee.spec, operandCount } }
+      : { kind: "call", name, callee, roleOf };
+  }
+
+  private refusal(refusal: Refusal, pos: Pos, ctx: EvalContext<T>): TemplateError {
+    switch (refusal.kind) {
+      case "notAFunction":
+        return new EvalError(
+          `cannot apply arguments to a ${refusal.headType} primary; only functions take arguments`,
+          pos,
+          { source: ctx.source },
+        );
+      case "funcNotFound":
+        return new FuncNotFoundError(refusal.name, pos, {
+          source: ctx.source,
+          available: [...this.funcs.keys()],
+        });
+      case "argCount":
+        return argCountError(refusal.name, refusal.spec, refusal.operandCount, pos, ctx.source);
+    }
+  }
+
+  // A call of a registered func the dispatch admitted: a command head with
+  // its arguments and piped value, or a bare identifier operand with
+  // neither. Go refuses a count before evaluating any argument, so a refused
+  // call never gets here and reports none of its arguments' marks: no mark
+  // can clear a count error.
   private call(
-    name: string,
-    callee: Callee,
+    { name, callee, roleOf }: AdmittedCall,
     argNodes: readonly Node[],
     piped: Piped,
     pos: Pos,
@@ -1719,15 +1670,6 @@ export class Engine<T> {
     reads: Reads,
   ): unknown {
     const { fn } = callee;
-    // Go refuses a call's argument count before evaluating any argument, so
-    // a refused call runs none of them and reports none of their marks: no
-    // mark can clear a count error.
-    const role = callee.admit(
-      name,
-      argNodes.length + (piped.kind === "value" ? 1 : 0),
-      pos,
-      ctx.source,
-    );
     // [LAW:dataflow-not-control-flow] Every argument reads through the
     // view its slot's role selects; `"computed"`'s view is today's single
     // set.
@@ -1736,7 +1678,7 @@ export class Engine<T> {
       style: asStyle(reads),
       content: reads,
     };
-    const into = (i: number): Reads => views[role(i)];
+    const into = (i: number): Reads => views[roleOf(i)];
     if (piped.kind === "value") addProvenance(into(argNodes.length), piped.provenance);
     // [LAW:dataflow-not-control-flow] One dispatch path. Lazy funcs
     // receive thunks (so they can short-circuit), eager funcs receive
@@ -1744,7 +1686,7 @@ export class Engine<T> {
     // shape of `args`, not in whether the gate runs. Lazy funcs declare
     // permissive slots (e.g. `"truthy"`) so the validation is a no-op
     // against thunks.
-    const lazy = isLazy(fn);
+    const lazy = callMode(fn) === "lazy";
     const args: unknown[] = argNodes.map((n, i) => {
       const r = into(i);
       return lazy ? () => this.evalPrimary(n, scope, ctx, r) : this.evalPrimary(n, scope, ctx, r);
@@ -1797,7 +1739,7 @@ export class Engine<T> {
       // whichever view the enclosing argument's role chose, so a call in a
       // `"style"` argument still reaches the outer result as style.
       result = readCarrier(
-        isInclude(fn)
+        callMode(fn) === "include"
           ? this.include(name, args[0] as string, args[1], pos, ctx, reads)
           : (fn.fn as (...a: unknown[]) => unknown)(...args),
         reads.text,
@@ -1878,9 +1820,9 @@ export class Engine<T> {
       case "Variable":
         return this.resolveVariable(node.idents, scope, node.pos, ctx, into);
       case "Identifier": {
-        const callee = this.funcs.get(node.ident);
-        if (callee === undefined) throw this.funcNotFound(node.ident, node.pos, ctx);
-        return this.call(node.ident, callee, [], NO_PIPE, node.pos, scope, ctx, into);
+        const dispatch = this.dispatchFunc(node.ident, 0);
+        if (dispatch.kind === "refused") throw this.refusal(dispatch.refusal, node.pos, ctx);
+        return this.call(dispatch, [], NO_PIPE, node.pos, scope, ctx, into);
       }
       case "Chain":
         return this.resolveFieldChain(
@@ -2030,8 +1972,9 @@ export function enforceArgTypes(
 // the remaining ones into the wrong slots, so checking types first
 // reports a missing argument as a type error: `substr "a"` used to
 // complain that a string flowed into an integer slot, which is
-// confidently wrong about which mistake the author made. The engine runs
-// it before evaluating any argument, as Go's `evalCall` does.
+// confidently wrong about which mistake the author made. The engine's
+// dispatch admits the count before evaluating any argument, as Go's
+// `evalCall` does.
 export function admitArgCount(
   funcName: string,
   spec: ArgSpec,
@@ -2039,10 +1982,26 @@ export function admitArgCount(
   pos: Pos,
   src: string | undefined,
 ): void {
-  const accepted = acceptedArgCount(spec.argTypes, spec.arity);
-  if (count < accepted.minimum || count > accepted.maximum) {
-    throw new ArgCountError(funcName, accepted, count, pos, { source: src });
-  }
+  if (!admits(spec, count)) throw argCountError(funcName, spec, count, pos, src);
+}
+
+function argCountError(
+  funcName: string,
+  spec: ArgSpec,
+  count: number,
+  pos: Pos,
+  src: string | undefined,
+): ArgCountError {
+  return new ArgCountError(funcName, acceptedArgCount(spec.argTypes, spec.arity), count, pos, {
+    source: src,
+  });
+}
+
+// [LAW:single-enforcer] The one count rule: what a call is refused for, and
+// what static introspection reads as a refused call.
+function admits(spec: ArgSpec, count: number): boolean {
+  const { minimum, maximum } = acceptedArgCount(spec.argTypes, spec.arity);
+  return count >= minimum && count <= maximum;
 }
 
 // The slot loop: every value against its declared type, on a count
@@ -2220,10 +2179,10 @@ function makeSlotIndex(slots: number, arity: Arity): (i: number) => number {
 interface Callee {
   readonly fn: TemplateFunc;
   readonly spec: ArgSpec;
-  // [LAW:parse-dont-validate] Refuses a count the declaration does not
-  // accept; the role lookup it returns is total over the count it
-  // admitted, which is the only way to get one.
-  readonly admit: (name: string, count: number, pos: Pos, src: string | undefined) => RoleOf;
+  // [LAW:parse-dont-validate] `undefined` for a count the declaration
+  // does not accept; the role lookup it returns is total over the count
+  // it admitted, which is the only way to get one.
+  readonly admit: (count: number) => RoleOf | undefined;
 }
 
 type RoleOf = (i: number) => SlotRole;
@@ -2238,10 +2197,7 @@ function toCallee(fn: TemplateFunc, slots: readonly Slot[]): Callee {
   return {
     fn,
     spec,
-    admit: (name, count, pos, src) => {
-      admitArgCount(name, spec, count, pos, src);
-      return roleOf;
-    },
+    admit: (count) => (admits(spec, count) ? roleOf : undefined),
   };
 }
 
@@ -2535,13 +2491,6 @@ function humanArgType(t: ArgType): string {
   }
 }
 
-// [LAW:single-enforcer] The frame every `if`, `with` and `range` opens,
-// spanning its pipe, its body and its else, so a `:=` anywhere in the
-// construct ends with it, as Go marks and pops its variable stack.
-function constructFrame(scope: Scope): Scope {
-  return pushScope(scope, scope.dot);
-}
-
 // [LAW:single-enforcer] Reading and assigning an undeclared variable
 // fail alike, with Go's text/template exec.go message.
 function undefinedVariable(name: string, pos: Pos, ctx: { source: string | undefined }): EvalError {
@@ -2642,32 +2591,4 @@ function compareMapKeys(a: unknown, b: unknown): number {
   const as = String(a);
   const bs = String(b);
   return as === bs ? 0 : as < bs ? -1 : 1;
-}
-
-// ---------------------------------------------------------------------------
-// Numeric-literal helper.
-// ---------------------------------------------------------------------------
-
-function numberValue(n: {
-  readonly intValue?: bigint;
-  readonly floatValue?: number;
-  readonly complexValue?: readonly [number, number];
-}): unknown {
-  if (n.intValue !== undefined) {
-    const bi = n.intValue;
-    if (bi >= BigInt(Number.MIN_SAFE_INTEGER) && bi <= BigInt(Number.MAX_SAFE_INTEGER)) {
-      return Number(bi);
-    }
-    return bi;
-  }
-  if (n.floatValue !== undefined) return n.floatValue;
-  if (n.complexValue !== undefined) return n.complexValue;
-  // [LAW:one-source-of-truth] The AST contract guarantees one of
-  // intValue/floatValue/complexValue is set on a NumberNode. Reaching
-  // here means the parser produced a NumberNode missing all three —
-  // an internal invariant break, not a runtime input we should
-  // silently coerce to undefined.
-  throw new Error(
-    "internal: NumberNode has none of intValue/floatValue/complexValue — parser invariant violated",
-  );
 }

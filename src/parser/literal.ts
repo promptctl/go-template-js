@@ -3,6 +3,7 @@
 // strconv.UnquoteChar (text/template/parse: parse.go term, node.go newNumber).
 
 import { ParseError } from "../errors.js";
+import type { NumberNode } from "./ast.js";
 import type { Quote, Token } from "./lexer.js";
 import { pos } from "./pos.js";
 
@@ -219,4 +220,30 @@ function invalidSyntax(lit: Literal, from: number, to: number): ParseError {
 // Go's refusal of a character constant as a whole, located at the constant.
 function refuseConstant(lit: Literal, message: string): ParseError {
   return new ParseError(message, lit.token.pos, { found: lit.token.value, source: lit.source });
+}
+
+/**
+ * The JS value a number literal evaluates to: a safe integer as a `number`, a
+ * larger one as a `bigint`, a float as a `number`, a complex as its
+ * `[real, imag]` pair. Shared by evaluation and static introspection, so a
+ * literal reads the same to both.
+ */
+export function numberValue(n: NumberNode): number | bigint | readonly [number, number] {
+  if (n.intValue !== undefined) {
+    const bi = n.intValue;
+    if (bi >= BigInt(Number.MIN_SAFE_INTEGER) && bi <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      return Number(bi);
+    }
+    return bi;
+  }
+  if (n.floatValue !== undefined) return n.floatValue;
+  if (n.complexValue !== undefined) return n.complexValue;
+  // [LAW:one-source-of-truth] The AST contract guarantees one of
+  // intValue/floatValue/complexValue is set on a NumberNode. Reaching
+  // here means the parser produced a NumberNode missing all three —
+  // an internal invariant break, not a runtime input we should
+  // silently coerce to undefined.
+  throw new Error(
+    "internal: NumberNode has none of intValue/floatValue/complexValue — parser invariant violated",
+  );
 }

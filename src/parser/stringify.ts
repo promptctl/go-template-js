@@ -147,11 +147,11 @@ function formatBranch(
 
 function formatTemplate(node: TemplateNode): string {
   const arg = node.pipe ? ` ${formatPipe(node.pipe)}` : "";
-  return wrapAction(`template ${JSON.stringify(node.name)}${arg}`, node.trim);
+  return wrapAction(`template ${node.name.raw}${arg}`, node.trim);
 }
 
 function formatBlock(node: BlockNode): string {
-  const head = wrapAction(`block ${JSON.stringify(node.name)} ${formatPipe(node.pipe)}`, {
+  const head = wrapAction(`block ${node.name.raw} ${formatPipe(node.pipe)}`, {
     trimLeft: node.trim.trimLeft,
     trimRight: false,
   });

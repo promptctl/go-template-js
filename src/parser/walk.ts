@@ -36,6 +36,11 @@ export function walk(node: Node, visit: Visitor): void {
 /**
  * The direct children of a node, in source order. Empty for leaves.
  *
+ * A `{{block}}`'s children are its pipe only. Go's parser reads
+ * `{{block "b" pipe}}body{{end}}` as `{{define "b"}}body{{end}}` plus
+ * `{{template "b" pipe}}`, so the body belongs to the define, which runs it
+ * in a scope of its own, and a walk of the enclosing body never enters it.
+ *
  * Returning a fresh array each call keeps the contract simple — callers
  * may iterate or splat without aliasing surprises. The cost is trivial
  * for AST traversal.
@@ -72,10 +77,25 @@ export function children(node: Node): readonly Node[] {
     case "Template":
       return node.pipe ? [node.pipe] : [];
     case "Block":
-      return [node.pipe, node.list];
+      return [node.pipe];
     default:
       return assertNever(node);
   }
+}
+
+/**
+ * Every variable an `=` assigns somewhere in `nodes`, nested constructs and
+ * parenthesised pipes included: what running them may change in the
+ * enclosing scope.
+ */
+export function assignedIn(nodes: Iterable<Node>): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const node of nodes) {
+    walk(node, (n) => {
+      if (n.type === "Pipe" && n.isAssign) for (const decl of n.decls) names.add(decl.idents[0]);
+    });
+  }
+  return names;
 }
 
 /**

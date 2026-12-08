@@ -11,6 +11,7 @@ import type {
   WithNode,
 } from "./ast.js";
 import { NO_TRIM } from "./ast.js";
+import { parse } from "./parser.js";
 import { pos } from "./pos.js";
 import { stringify } from "./stringify.js";
 
@@ -135,6 +136,7 @@ describe("stringify", () => {
       pos: P,
       node: inner,
       fields: ["x", "y"],
+      fieldsPos: P,
     };
     expect(stringify(chain)).toBe("(make).x.y");
   });
@@ -216,7 +218,7 @@ describe("stringify", () => {
     const node: TemplateNode = {
       type: "Template",
       pos: P,
-      name: "footer",
+      name: { type: "String", pos: P, raw: '"footer"', value: "footer" },
       pipe: {
         type: "Pipe",
         pos: P,
@@ -233,7 +235,7 @@ describe("stringify", () => {
     const node: BlockNode = {
       type: "Block",
       pos: P,
-      name: "hdr",
+      name: { type: "String", pos: P, raw: '"hdr"', value: "hdr" },
       pipe: {
         type: "Pipe",
         pos: P,
@@ -279,5 +281,10 @@ describe("stringify", () => {
       ],
     };
     expect(stringify(root)).toBe("Hello, {{ .name }}!");
+  });
+
+  it("prints a template or block name as written, so it re-parses to the same name node", () => {
+    const source = '{{ template "f\\x6fo" . }}{{ block `b` . }}x{{ end }}';
+    expect(stringify(parse(source).root)).toBe(source);
   });
 });

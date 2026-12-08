@@ -25,6 +25,7 @@ Go template syntax + Sprig subset, generic over output type, in TypeScript.
 - [Sprig subset](#sprig-subset)
 - [Composing funcs from multiple sources](#composing-funcs-from-multiple-sources)
 - [Rendering a define as a value: `include`](#rendering-a-define-as-a-value-include)
+- [Static introspection](#static-introspection)
 - [Divergences from Go](#divergences-from-go)
 - [Errors](#errors)
 - [Versioning policy](#versioning-policy)
@@ -326,6 +327,35 @@ tpl.evaluateDefine("card", { title: "hi" }).join(""); // "[hi]"
 
 An undefined name is the host's mistake, not the template's: it throws a plain `Error` (not a `TemplateError`) reading `template "name" is not defined`, where Go returns `no template "name" associated with template "..."`. `template.defines().names()` lists, sorted, every name the template can render, inherited ones included. Errors inside the define, a stack overflow included, point into the source that declared it.
 
+## Static introspection
+
+A parsed template answers questions about itself without evaluating anything or calling any func:
+
+- `template.referencedFunctions()`: the set of func names it references.
+- `template.referencedCalls()`: each call with its arguments, literal ones decoded.
+- `template.bodies()`: each body it can render, with the calls it makes and the field chains it applies, traced as the evaluator would run them.
+
+```ts
+const tpl = engine.parse(
+  '{{ define "piece" }}{{ .self.label }}{{ end }}' +
+    '{{ $r := . }}{{ include "piece" $r }}{{ (.self.data) | include "piece" }}',
+);
+const [entry, piece] = tpl.bodies();
+entry.calls.map((c) => c.data);
+// [{ kind: "data", path: [] }, { kind: "data", path: ["self", "data"] }]
+piece.references[0];
+// { span: { start: 23, end: 34 }, receiver: { kind: "data", path: [] }, fields: ["self", "label"] }
+```
+
+- `bodies()` lists the entry point (`name: null`), then every define the template can invoke: its own in source order, then inherited ones nearest first.
+- Each body is traced against the data it is invoked with. A value is `{ kind: "data", path }` (that data, then those fields), a `literal`, or `unknown`. To follow data from the entry point into a define, compose a call's `data` with the paths inside the define it invokes.
+- Data is followed through grouping, pipes, `with`, and variables. It is `unknown` where only evaluation can tell: a func's result, a `range` element, or a variable that differs between the paths reaching it, such as one an `if` may reassign.
+- A call's `callee` is `literal` only when the name is a written string literal, and then it has the name's span. Any other name is `computed`, with its value.
+- `form` says whether the call is `template`, `block`, or `include`. `include` is recognized under whatever name it is registered.
+- Each body reports what some run of it can reach. A path ends where evaluation would stop on it: at a refusal (an unknown func, a call with a wrong argument count, a `template` or `include` naming no define, an undeclared variable), a `{{break}}`, or a `{{continue}}`. Nothing past that point on that path is reported, including the operands of a refused call.
+- A `span` holds indices into the body's `source`, counted as JavaScript strings count them: `source.slice(span.start, span.end)` is the text. An inherited body's `source` is the source that declared it.
+- The result is computed on every call and not kept, so cache it if you read it often. A preamble shared by many templates is not analyzed once per template ahead of time.
+
 ## Divergences from Go
 
 The engine matches Go's `text/template` semantics aggressively. The remaining divergences are host-imposed — JavaScript cannot represent the relevant Go type, or the standard libraries differ:
@@ -385,9 +415,10 @@ Every error carries `pos`, `source`, and a `kind` discriminator. `.toString()` p
 
 The package exports exactly the following from `"@promptctl/go-template-js"` — anything else is internal and may change at any time:
 
-- Engine: `createEngine`, `Engine`, `Template`, `EngineConfig`, `OutputComposition`, `FuncMap`, `TemplateFunc`, `ArgType`, `Arity`, `MissingKeyOption`, `Delims`.
+- Engine: `createEngine`, `Engine`, `Template`, `EngineConfig`, `OutputComposition`, `FuncMap`, `TemplateFunc`, `ArgType`, `ArgRole`, `ArgSlot`, `Arity`, `MissingKeyOption`, `Delims`.
 - Provenance: `marked`, `unmarked`, `Marked`.
-- Sub-templates: `include`.
+- Sub-templates: `include`, `Defines`.
+- Static introspection: `ReferencedCall`, `ReferencedArg`, `ReferencedLiteral`, `staticDictEntries`, `TemplateBody`, `TemplateCall`, `TemplateCallee`, `FieldReference`, `StaticValue`, `SourceSpan`.
 - Errors: `TemplateError`, `ParseError`, `EvalError`, `FuncNotFoundError`, `ArgCountError`, `ArgCount`, `TypeMismatchError`, `MissingFieldError`, `FailError`, `ErrorKind`.
 - Sprig categories: `sprigDefaults`, `sprigStrings`, `sprigMath`, `sprigLists`, `sprigDicts`, `sprigRegex`, `sprigTypes`, `sprigConversions`, `sprigSemver`, `sprigFlow`, `sprigRandom`, `sprigHash`, `sprigDatetime`.
 
