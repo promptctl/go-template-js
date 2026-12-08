@@ -4,19 +4,15 @@
 
 import { ParseError } from "../errors.js";
 import type { Quote, Token } from "./lexer.js";
-import type { Pos } from "./pos.js";
+import { pos } from "./pos.js";
 
-// What one escape or character stands for, as strconv.UnquoteChar reports it:
-// a rune, or — for `\x` and octal escapes — a single byte, which in a string
-// sits beside its neighbours' bytes rather than being encoded as a rune.
-interface Unit {
+// What one escape or character stands for, as strconv.UnquoteChar reports it —
+// a rune, or (for `\x` and octal escapes) a single byte, which in a string
+// sits beside its neighbours' bytes rather than being encoded as a rune — and
+// the index in the body just past it.
+interface Decoded {
   readonly kind: "rune" | "byte";
   readonly value: number;
-}
-
-// A decoded unit and the index in the body just past it.
-interface Decoded {
-  readonly unit: Unit;
   readonly next: number;
 }
 
@@ -28,44 +24,47 @@ interface Literal {
   readonly source: string;
 }
 
+// An interpreted literal's text, read as Go reads source: a lone surrogate is
+// the UTF-16 form of ill-formed text, which strconv.UnquoteChar reads as U+FFFD
+// (utf8.RuneError). toWellFormed makes that replacement once, keeping every
+// index, so each later step sees only Unicode scalar values.
+const interpreted = (token: Token, quote: Quote, source: string): Literal => ({
+  token,
+  body: token.value.slice(1, -1).toWellFormed(),
+  quote,
+  source,
+});
+
 /** A string token's value: strconv.Unquote of a raw (`…`) or interpreted ("…") literal. */
 export function unquote(token: Token, source: string): string {
-  const body = token.value.slice(1, -1);
   // strconv.Unquote reads the kind off the opening quote, as here.
   return token.value.startsWith("`")
-    ? // A raw literal is its text, minus carriage returns (Go spec: raw string literals).
-      body.replaceAll("\r", "")
-    : unquoteInterpreted({ token, body, quote: '"', source });
+    ? // A raw literal is its text, minus carriage returns (Go spec: raw string
+      // literals). Go keeps a raw string's bytes as written, so this keeps its text.
+      token.value.slice(1, -1).replaceAll("\r", "")
+    : unquoteInterpreted(interpreted(token, '"', source));
 }
 
 /** A character constant's value: the one rune (or byte) between its quotes. */
 export function unquoteChar(token: Token, source: string): number {
-  const lit: Literal = { token, body: token.value.slice(1, -1), quote: "'", source };
-  const { unit, next } = decodeUnit(lit, 0);
-  if (next !== lit.body.length) {
-    throw new ParseError(`malformed character constant: ${token.value}`, token.pos, {
-      found: token.value,
-      source,
-    });
-  }
-  return unit.value;
+  const lit = interpreted(token, "'", source);
+  const { value, next } = decodeUnit(lit, 0);
+  if (next !== lit.body.length)
+    throw refuseConstant(lit, `malformed character constant: ${token.value}`);
+  return value;
 }
 
 // The literal as Go holds it — bytes — then read back as UTF-8, once. Text
 // between escapes is encoded whole, so the result is one flat string: building
 // it character by character would leave V8 a cons-string (rope) node per
 // character, retained for the parsed template's lifetime.
-// [LAW:one-source-of-truth] exception: text between escapes reaches U+FFFD
-// for a lone surrogate through TextEncoder (WHATWG Encoding's rule), not
-// through sourceRune; the two state the same rule, and parser.test.ts pins
-// both paths to it.
 function unquoteInterpreted(lit: Literal): string {
   const parts: Uint8Array[] = [];
   let i = 0;
   for (let slash = lit.body.indexOf("\\"); slash !== -1; slash = lit.body.indexOf("\\", i)) {
     parts.push(utf8Encoder.encode(lit.body.slice(i, slash)));
-    const { unit, next } = decodeEscape(lit, slash);
-    parts.push(UNIT_BYTES[unit.kind](unit.value));
+    const { kind, value, next } = decodeEscape(lit, slash);
+    parts.push(UNIT_BYTES[kind](value));
     i = next;
   }
   parts.push(utf8Encoder.encode(lit.body.slice(i)));
@@ -77,24 +76,26 @@ const utf8Encoder = new TextEncoder();
 // decoder's default would drop the first.
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-const UNIT_BYTES: Readonly<Record<Unit["kind"], (value: number) => Uint8Array>> = {
+const UNIT_BYTES: Readonly<Record<Decoded["kind"], (value: number) => Uint8Array>> = {
   rune: (value) => utf8Encoder.encode(String.fromCodePoint(value)),
   byte: (value) => Uint8Array.of(value),
 };
 
 function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
-  parts.reduce((at, part) => {
+  let at = 0;
+  for (const part of parts) {
     out.set(part, at);
-    return at + part.length;
-  }, 0);
+    at += part.length;
+  }
   return out;
 }
 
-// [LAW:no-silent-failure] exception to Go parity: Go accepts byte escapes that
-// leave a string invalid UTF-8 (`"\xff"` renders the byte 0xff); a JavaScript
-// string holds UTF-16 text, not bytes, so such a literal has no faithful value
-// here and is refused rather than altered.
+// The one departure from Go here: Go accepts byte escapes that leave a string
+// invalid UTF-8 (`"\xff"` renders the byte 0xff), but a JavaScript string
+// holds UTF-16 text, not bytes, so such a literal has no faithful value.
+// [LAW:no-silent-failure] It is refused, located at the literal whose bytes
+// they are, rather than altered.
 function decodeUtf8(lit: Literal, bytes: Uint8Array): string {
   try {
     return utf8Decoder.decode(bytes);
@@ -110,20 +111,16 @@ function decodeUtf8(lit: Literal, bytes: Uint8Array): string {
 // One character or escape, starting at `at`.
 function decodeUnit(lit: Literal, at: number): Decoded {
   const c = lit.body.codePointAt(at);
-  if (c === undefined) throw invalidSyntax(lit, at, at);
+  // Only an empty character constant runs out of body here.
+  if (c === undefined) throw refuseConstant(lit, "invalid syntax");
   return c === BACKSLASH
     ? decodeEscape(lit, at)
-    : { unit: { kind: "rune", value: sourceRune(c) }, next: at + String.fromCodePoint(c).length };
+    : { kind: "rune", value: c, next: at + String.fromCodePoint(c).length };
 }
 
 const BACKSLASH = 0x5c;
 
 const isSurrogate = (c: number) => c >= 0xd800 && c <= 0xdfff;
-
-// The rune a source character stands for. A lone surrogate is the UTF-16 form
-// of ill-formed text, which Go's strconv.UnquoteChar reads as U+FFFD
-// (utf8.RuneError); a paired one never reaches here, as codePointAt joins it.
-const sourceRune = (c: number) => (isSurrogate(c) ? 0xfffd : c);
 
 // The escape whose backslash sits at `slash`.
 function decodeEscape(lit: Literal, slash: number): Decoded {
@@ -137,7 +134,7 @@ type EscapeDecoder = (lit: Literal, slash: number) => Decoded;
 // `\n`, `\t`, …: the letter stands for one fixed rune.
 const runeEscape =
   (value: number): EscapeDecoder =>
-  (_lit, slash) => ({ unit: { kind: "rune", value }, next: slash + 2 });
+  (_lit, slash) => ({ kind: "rune", value, next: slash + 2 });
 
 // `\xhh` and `\ooo`: exactly `width` digits in `radix`, naming one byte.
 // Octal has no letter — its first digit follows the backslash directly.
@@ -148,7 +145,7 @@ const byteEscape =
     const end = start + width;
     const value = readDigits(lit, slash, start, end, radix);
     if (value > 0xff) throw invalidSyntax(lit, slash, end);
-    return { unit: { kind: "byte", value }, next: end };
+    return { kind: "byte", value, next: end };
   };
 
 // `\uhhhh` and `\Uhhhhhhhh`: exactly `width` hex digits naming a Unicode
@@ -162,7 +159,7 @@ const codePointEscape =
     if (value > 0x10ffff || isSurrogate(value)) {
       throw invalidSyntax(lit, slash, end);
     }
-    return { unit: { kind: "rune", value }, next: end };
+    return { kind: "rune", value, next: end };
   };
 
 const DIGITS: Readonly<Record<8 | 16, RegExp>> = { 8: /^[0-7]+$/, 16: /^[0-9a-fA-F]+$/ };
@@ -212,10 +209,14 @@ const ESCAPES: Readonly<Record<Quote, ReadonlyMap<string, EscapeDecoder>>> = {
 // quote.
 function invalidSyntax(lit: Literal, from: number, to: number): ParseError {
   const { line, column, offset } = lit.token.pos;
-  const at: Pos = { line, column: column + from + 1, offset: offset + from + 1 };
-  return new ParseError("invalid syntax", at, {
+  return new ParseError("invalid syntax", pos(line, column + from + 1, offset + from + 1), {
     expected: "valid escape sequence",
     found: lit.body.slice(from, to),
     source: lit.source,
   });
+}
+
+// Go's refusal of a character constant as a whole, located at the constant.
+function refuseConstant(lit: Literal, message: string): ParseError {
+  return new ParseError(message, lit.token.pos, { found: lit.token.value, source: lit.source });
 }

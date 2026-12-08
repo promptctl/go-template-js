@@ -145,5 +145,8 @@ describe("parse — what a parsed template retains for its string literals", () 
     expect(counts.get("concatenated string")).toBe(0);
     // Reading `probe` after the snapshot keeps it alive through it.
     expect(probe.parsed.root.nodes.length).toBeGreaterThan(0);
-  });
+    // Writing the snapshot is V8's work, not this walk's: inside a vitest
+    // worker it took 7.5s on Node 20.19 and 1.9s on Node 26 (Apple M-series,
+    // 2026-12-08), against 0.3s in a bare process.
+  }, 60_000);
 });

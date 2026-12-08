@@ -306,7 +306,7 @@ describe("parse — literals", () => {
   });
 
   // Go refuses each of these in parse, not execute, at the escape (or, for a
-  // character constant holding two characters, at the constant). The corpus
+  // character constant holding no character or two, at the constant). The corpus
   // pins Go's words (negative-literal-*); this pins where and when.
   it.each([
     ['"\\q"', "invalid syntax", "\\q", 5],
@@ -320,7 +320,7 @@ describe("parse — literals", () => {
     ['"\\uD800"', "invalid syntax", "\\uD800", 5],
     ['"\\u+123"', "invalid syntax", "\\u+123", 5],
     ['"\\U00110000"', "invalid syntax", "\\U00110000", 5],
-    ["''", "invalid syntax", "", 5],
+    ["''", "invalid syntax", "''", 4],
     ["'ab'", "malformed character constant: 'ab'", "'ab'", 4],
   ])("refuses %s at parse: %s, found %j at column %i", (literal, message, found, column) => {
     let err: unknown;
