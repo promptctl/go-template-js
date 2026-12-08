@@ -10,8 +10,9 @@
  * instanceof checks. Variability lives in the data (the discriminator
  * value), not in scattered conditionals.
  *
- * [LAW:one-source-of-truth] Every node carries `pos: Pos` from a single
- * canonical Pos type. No node grows its own ad-hoc position fields.
+ * [LAW:one-source-of-truth] Every position is a `Pos`, the one canonical
+ * position type: each node's own `pos`, and the few source facts a node
+ * holds without a node of their own (a chain's fields, a template name).
  */
 
 import type { Pos } from "./pos.js";
@@ -124,6 +125,8 @@ export interface ListNode extends NodeBase<"List"> {
 export interface ChainNode extends NodeBase<"Chain"> {
   readonly node: Node;
   readonly fields: readonly string[];
+  /** Where `.x.y` starts — the source of `fields`, right after the `)`. */
+  readonly fieldsPos: Pos;
 }
 
 /** A single command in a pipeline: head + arguments. */
@@ -203,7 +206,8 @@ export interface ContinueNode extends NodeBase<"Continue"> {
 
 /** `{{template "name" pipe?}}` — invokes a named template. */
 export interface TemplateNode extends NodeBase<"Template"> {
-  readonly name: string;
+  /** The quoted name as written; the name itself is its `value`. */
+  readonly name: StringNode;
   /** Optional argument expression. Absent when no pipe is supplied. */
   readonly pipe?: PipeNode;
   readonly trim: TrimMarkers;
@@ -211,7 +215,8 @@ export interface TemplateNode extends NodeBase<"Template"> {
 
 /** `{{block "name" pipe}} list {{end}}` — define + invoke in one form. */
 export interface BlockNode extends NodeBase<"Block"> {
-  readonly name: string;
+  /** The quoted name as written; the name itself is its `value`. */
+  readonly name: StringNode;
   readonly pipe: PipeNode;
   readonly list: ListNode;
   readonly trim: TrimMarkers;

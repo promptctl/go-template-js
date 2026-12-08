@@ -84,10 +84,26 @@ export interface DefineEntry {
 // AST-returning method.
 let chainDefines: (own: ReadonlyMap<string, DefineEntry>, parent: Defines) => Defines;
 let readDefine: (defines: Defines, name: string) => DefineEntry | undefined;
+let readLinks: (defines: Defines) => ReadonlyMap<string, DefineEntry>[];
 
 /** Nearest-first entry lookup through the inheritance chain. Package-internal. */
 export function lookupDefine(defines: Defines, name: string): DefineEntry | undefined {
   return readDefine(defines, name);
+}
+
+/**
+ * Every entry the set can render, nearest link first and in source order
+ * within a link. Package-internal.
+ *
+ * A link's map is in completion order — a define nested inside another body,
+ * or inside a block, finishes first — so each link is sorted by where its
+ * bodies start, which follows the order the headers were written in. The
+ * parser forbids redeclaring an inherited name, so no name repeats.
+ */
+export function defineEntries(defines: Defines): [string, DefineEntry][] {
+  return readLinks(defines).flatMap((own) =>
+    [...own].sort(([, a], [, b]) => a.list.pos.offset - b.list.pos.offset),
+  );
 }
 
 export class Defines {
@@ -103,6 +119,7 @@ export class Defines {
   static {
     chainDefines = (own, parent) => new Defines(own, parent);
     readDefine = (d, name) => d.#own.get(name) ?? (d.#parent && readDefine(d.#parent, name));
+    readLinks = (d) => [d.#own, ...(d.#parent ? readLinks(d.#parent) : [])];
   }
 
   has(name: string): boolean {
@@ -112,15 +129,11 @@ export class Defines {
   /**
    * Every name this set can render, own and inherited, sorted — what a
    * consumer reads after `evaluateDefine` reports a name as not defined.
-   * The parser forbids redeclaring an inherited name, so the chain repeats
-   * none; the Set keeps the listing duplicate-free without leaning on that.
    */
   names(): string[] {
-    const names = new Set<string>();
-    for (let d: Defines | undefined = this; d; d = d.#parent) {
-      for (const name of d.#own.keys()) names.add(name);
-    }
-    return [...names].sort();
+    return defineEntries(this)
+      .map(([name]) => name)
+      .sort();
   }
 }
 
@@ -504,14 +517,14 @@ class Parser {
     // A preceding `{{define}}` for the same name — in this source or in the
     // inherited set — takes precedence: the block body is the fallback, not
     // the override.
-    if (!this.defines.has(name) && !this.inherit.has(name)) {
-      this.defines.set(name, { list, source: this.source });
+    if (!this.defines.has(name.value) && !this.inherit.has(name.value)) {
+      this.defines.set(name.value, { list, source: this.source });
     }
     return { type: "Block", pos: startPos, name, pipe, list, trim } satisfies BlockNode;
   }
 
   private parseDefine(_startPos: Pos, _trimLeft: boolean): void {
-    const name = this.parseQuotedName();
+    const name = this.parseQuotedName().value;
     this.expect("RightDelim", "`}}`");
     // [LAW:types-are-the-program] Defines are independent parse
     // contexts in Go's text/template — `{{break}}` inside a `{{define}}`
@@ -531,7 +544,7 @@ class Parser {
     this.defines.set(name, { list, source: this.source });
   }
 
-  private parseQuotedName(): string {
+  private parseQuotedName(): StringNode {
     const t = this.next();
     if (t.type !== "String") {
       throw this.errAt(t, "expected template name (quoted string)", {
@@ -539,7 +552,11 @@ class Parser {
         found: tokenLabel(t),
       });
     }
-    return unquote(t, this.source);
+    return this.stringNode(t);
+  }
+
+  private stringNode(t: Token): StringNode {
+    return { type: "String", pos: t.pos, raw: t.value, value: unquote(t, this.source) };
   }
 
   // -------------------------------------------------------------------
@@ -640,12 +657,7 @@ class Parser {
       case "Identifier":
         return { type: "Identifier", pos: t.pos, ident: t.value } satisfies IdentifierNode;
       case "String":
-        return {
-          type: "String",
-          pos: t.pos,
-          raw: t.value,
-          value: unquote(t, this.source),
-        } satisfies StringNode;
+        return this.stringNode(t);
       case "Number":
         return numberFromToken(t);
       case "Char":
@@ -675,15 +687,16 @@ class Parser {
     // The lexer's Field tokens carry source positions; if there was
     // whitespace between `)` and the next Field, their positions
     // won't be consecutive.
-    const fields: string[] = [];
-    const expectedNextOffset = rparen.pos.offset + 1;
     const t = this.peek();
-    if (t.type === "Field" && t.pos.offset === expectedNextOffset) {
-      this.next();
-      fields.push(...t.value.slice(1).split("."));
-    }
-    if (fields.length === 0) return inner;
-    return { type: "Chain", pos: startPos, node: inner, fields } satisfies ChainNode;
+    if (t.type !== "Field" || t.pos.offset !== rparen.pos.offset + 1) return inner;
+    this.next();
+    return {
+      type: "Chain",
+      pos: startPos,
+      node: inner,
+      fields: t.value.slice(1).split("."),
+      fieldsPos: t.pos,
+    } satisfies ChainNode;
   }
 }
 

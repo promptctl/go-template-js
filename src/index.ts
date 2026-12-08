@@ -12,7 +12,9 @@
  *   → FuncNotFoundError, ArgCountError, TypeMismatchError,
  *   MissingFieldError; the ErrorKind discriminator string union.
  * - Static introspection: ReferencedCall / ReferencedArg /
- *   ReferencedLiteral (see Template.referencedCalls) and
+ *   ReferencedLiteral (see Template.referencedCalls);
+ *   TemplateBody / TemplateCall / TemplateCallee / FieldReference /
+ *   StaticValue / SourceSpan (see Template.bodies); and
  *   staticDictEntries, the literal-`(dict …)` argument reader.
  * - Sub-template inheritance: Defines, the opaque set a parse can invoke
  *   (Template.defines, Engine.parse's `inherit` parameter).
@@ -27,6 +29,15 @@
  * that those imports carry no compatibility promise.
  */
 
+export type {
+  FieldReference,
+  SourceSpan,
+  TemplateBody,
+  TemplateCall,
+  TemplateCallee,
+} from "./analysis/bodies.js";
+export type { ReferencedArg, ReferencedCall, ReferencedLiteral } from "./analysis/referenced.js";
+export type { StaticValue } from "./analysis/value.js";
 export {
   type ArgCount,
   ArgCountError,
@@ -52,9 +63,6 @@ export {
   type FuncMap,
   type MissingKeyOption,
   type OutputComposition,
-  type ReferencedArg,
-  type ReferencedCall,
-  type ReferencedLiteral,
   Template,
   type TemplateFunc,
 } from "./evaluator/evaluator.js";

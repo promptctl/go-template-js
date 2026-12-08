@@ -135,6 +135,7 @@ describe("stringify", () => {
       pos: P,
       node: inner,
       fields: ["x", "y"],
+      fieldsPos: P,
     };
     expect(stringify(chain)).toBe("(make).x.y");
   });
@@ -216,7 +217,7 @@ describe("stringify", () => {
     const node: TemplateNode = {
       type: "Template",
       pos: P,
-      name: "footer",
+      name: { type: "String", pos: P, raw: '"footer"', value: "footer" },
       pipe: {
         type: "Pipe",
         pos: P,
@@ -233,7 +234,7 @@ describe("stringify", () => {
     const node: BlockNode = {
       type: "Block",
       pos: P,
-      name: "hdr",
+      name: { type: "String", pos: P, raw: '"hdr"', value: "hdr" },
       pipe: {
         type: "Pipe",
         pos: P,

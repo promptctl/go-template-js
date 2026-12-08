@@ -142,7 +142,7 @@ export class Lexer {
     this.rightDelim = delims.right;
   }
 
-  /** Position of the next byte to consume. */
+  /** Position of the next UTF-16 code unit to consume. */
   pos(): Pos {
     return { line: this.line, column: this.column, offset: this.offset };
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ReferencedArg, ReferencedLiteral } from "../../evaluator/evaluator.js";
+import type { ReferencedArg, ReferencedLiteral } from "../../analysis/referenced.js";
 import { dict, staticDictEntries } from "./dict.js";
 
 describe("sprig.dict", () => {
