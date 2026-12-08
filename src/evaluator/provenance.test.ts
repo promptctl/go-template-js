@@ -609,7 +609,6 @@ describe("provenance: a mark that may change the text is reported as reaching it
     // Here the range runs no iteration, so $x is the whole value; at a red
     // step it would be the colour.
     `{{ $x := "" }}{{ range $x = faint (stepped 0.1 "#ff0000" 1 "#0000ff") "x" }}{{ end }}{{ $x }}`,
-    `{{ ${STEP} | . }}`,
   ])("%s", (src) => {
     const { out } = runStyled(src, {});
     expect(sides(out.at(-1))).toEqual({ text: new Set([STEPPED]), style: new Set() });
@@ -644,6 +643,12 @@ describe("provenance: registrations that declare no roles report as before", () 
   });
 });
 
+describe("a primary takes no piped argument, as in Go", () => {
+  it.each(['{{ "a" | . }}', '{{ "a" | .X }}', '{{ $y := 1 }}{{ "a" | $y }}'])("%s", (src) => {
+    expect(() => run(src, { X: "x" })).toThrow(/only functions take arguments/);
+  });
+});
+
 describe("argument roles are checked when the engine is built", () => {
   const build = (fn: Partial<FuncMap[string]>) => () =>
     createEngine<string>({
@@ -661,7 +666,19 @@ describe("argument roles are checked when the engine is built", () => {
 
   it("a slot's type is checked inside a role", () => {
     expect(build({ argTypes: [{ type: "number" as never, role: "style" }, "value"] })).toThrow(
-      /argTypes\[0\] is "number", which is not an ArgType/,
+      /argTypes\[0\]\.type is "number", which is not an ArgType/,
+    );
+  });
+
+  it("a slot that is neither a type nor a typed role is refused by name", () => {
+    expect(build({ argTypes: [null as never, "value"] })).toThrow(
+      /^EngineConfig\.funcs\.f: argTypes\[0\] is null, which is not an ArgType/,
+    );
+  });
+
+  it("a slot with no role is written as its bare type", () => {
+    expect(build({ argTypes: [{ type: "string", role: "computed" as never }, "value"] })).toThrow(
+      /argTypes\[0\]\.role is "computed", which is not an ArgRole/,
     );
   });
 
@@ -681,6 +698,15 @@ describe("argument roles are checked when the engine is built", () => {
 });
 
 describe("a call's argument count is refused before any argument runs", () => {
+  it("a marked piped value into a call with too many arguments is a count error", () => {
+    const decided: unknown[][] = [];
+    expect(() => engine({ decided }).parse(`{{ ${STEP} | fg "#fff" "x" }}`).evaluate({})).toThrow(
+      /wrong number of args for fg: want 2 got 3/,
+    );
+    // A count error is static: no mark can clear it.
+    expect(decided).toEqual([[]]);
+  });
+
   it("as Go does: the surplus write never happens", () => {
     const { decided } = { decided: [] as unknown[][] };
     const e = engine({ decided });

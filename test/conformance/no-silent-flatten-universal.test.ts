@@ -159,7 +159,7 @@ describe("conformance — no-silent-flatten universal property", () => {
   // adds it back to the union.
   it('no registered func declares the legacy "any" ArgType', () => {
     for (const [funcName, fn] of Object.entries(funcs)) {
-      for (const declared of fn.argTypes) {
+      for (const declared of fn.argTypes.map(slotType)) {
         expect(declared, `${funcName} slot declared "any"`).not.toBe("any");
       }
     }

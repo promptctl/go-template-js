@@ -33,7 +33,7 @@ import { sprigSemver } from "../sprig/semver/index.js";
 import { sprigStrings } from "../sprig/strings/index.js";
 import { sprigTypes } from "../sprig/types/index.js";
 import { defaultBuiltins } from "./builtins.js";
-import type { FuncMap } from "./evaluator.js";
+import { type FuncMap, slotType } from "./evaluator.js";
 import goArity from "./go-arity.fixture.json" with { type: "json" };
 
 const goSignatures: Record<string, { numIn: number; variadic: boolean } | undefined> =
@@ -119,7 +119,7 @@ describe("arity declarations mirror their Go signatures", () => {
       .filter(({ fn, go }) => fn.argTypes.length !== go.numIn)
       .map(
         ({ map, name, fn, go }) =>
-          `${map}.${name}: ${fn.argTypes.length} slots (${fn.argTypes.join(", ")}), Go declares ${go.numIn}`,
+          `${map}.${name}: ${fn.argTypes.length} slots (${fn.argTypes.map(slotType).join(", ")}), Go declares ${go.numIn}`,
       );
 
     expect(wrong).toEqual([]);

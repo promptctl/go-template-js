@@ -96,7 +96,7 @@ import { bindTruth, isTruthy } from "./truthy.js";
  * Every kind a slot may declare.
  *
  * [LAW:one-source-of-truth] The kinds are a *list* first and a type
- * second. `validateArgSpecs` must reject a declaration naming a kind
+ * second. `parseRegistrations` must reject a declaration naming a kind
  * that does not exist, and a runtime check needs a runtime list; writing
  * that list out beside a hand-maintained union would be the second
  * clock. So the array is authoritative and `ArgType` is derived from it
@@ -406,8 +406,10 @@ export function slotType(slot: ArgSlot): ArgType {
   return typeof slot === "string" ? slot : slot.type;
 }
 
-function slotRole(slot: ArgSlot): SlotRole {
-  return typeof slot === "string" ? "computed" : slot.role;
+// A parsed slot: the one record the type gate and the role lookup read.
+interface Slot {
+  readonly type: ArgType;
+  readonly role: SlotRole;
 }
 
 export type FuncMap = Record<string, TemplateFunc>;
@@ -565,36 +567,13 @@ function readsSlotsFromArgTypes(arity: Arity): boolean {
 // `never` assignment is the compile-time guardrail that forces an arm
 // per kind, and their throw is now unreachable by construction rather
 // than a live path a consumer can reach.
-function validateArgSpecs(funcs: FuncMap): FuncMap {
-  const legal: ReadonlySet<string> = new Set(ARG_TYPES);
-  const roles: ReadonlySet<string> = new Set(ARG_ROLES);
+function parseRegistrations(funcs: FuncMap): ReadonlyMap<string, Callee> {
+  const callees = new Map<string, Callee>();
   for (const [name, fn] of Object.entries(funcs)) {
     // An index loop, so a hole in a sparse array is refused too.
-    for (let slot = 0; slot < fn.argTypes.length; slot++) {
-      const declared = fn.argTypes[slot] as ArgSlot | undefined;
-      const type = declared === undefined ? undefined : slotType(declared);
-      if (type === undefined || !legal.has(type)) {
-        throw new Error(
-          `EngineConfig.funcs.${name}: argTypes[${slot}] is ${JSON.stringify(type)}, ` +
-            `which is not an ArgType; declare one of ${ARG_TYPES.join(", ")}`,
-        );
-      }
-      const role = slotRole(declared as ArgSlot);
-      if (role !== "computed" && !roles.has(role)) {
-        throw new Error(
-          `EngineConfig.funcs.${name}: argTypes[${slot}].role is ${JSON.stringify(role)}, ` +
-            `which is not an ArgRole; declare one of ${ARG_ROLES.join(", ")}`,
-        );
-      }
-      // `include`'s first argument picks the define and its result is a
-      // render the engine owns, so no role but the default is true of it.
-      if (role !== "computed" && isInclude(fn)) {
-        throw new Error(
-          `EngineConfig.funcs.${name}: include declares no argument roles; its name ` +
-            `argument chooses which text it renders`,
-        );
-      }
-    }
+    const slots = Array.from({ length: fn.argTypes.length }, (_, slot) =>
+      parseSlot(`EngineConfig.funcs.${name}: argTypes[${slot}]`, fn.argTypes[slot], isInclude(fn)),
+    );
     if (readsSlotsFromArgTypes(fn.arity) && fn.argTypes.length === 0) {
       throw new Error(
         `EngineConfig.funcs.${name}: arity ${JSON.stringify(fn.arity.kind)} needs at ` +
@@ -612,8 +591,42 @@ function validateArgSpecs(funcs: FuncMap): FuncMap {
           `it, so a negative or non-finite minimum would disable the lower bound`,
       );
     }
+    callees.set(name, toCallee(fn, slots));
   }
-  return funcs;
+  return callees;
+}
+
+// One declared slot, parsed: a bare type is a slot with no role.
+function parseSlot(where: string, declared: unknown, include: boolean): Slot {
+  if (typeof declared !== "object" || declared === null) {
+    return { type: parseArgType(where, declared), role: "computed" };
+  }
+  const { type, role } = declared as { readonly type?: unknown; readonly role?: unknown };
+  if (!(ARG_ROLES as readonly unknown[]).includes(role)) {
+    throw new Error(
+      `${where}.role is ${JSON.stringify(role)}, which is not an ArgRole; declare one of ` +
+        `${ARG_ROLES.join(", ")}, or the bare type for a slot with no role`,
+    );
+  }
+  // `include`'s first argument picks the define and its result is a render
+  // the engine owns, so no role is true of any of its slots.
+  if (include) {
+    throw new Error(
+      `${where}: include declares no argument roles; its name argument chooses which ` +
+        `text it renders`,
+    );
+  }
+  return { type: parseArgType(`${where}.type`, type), role: role as ArgRole };
+}
+
+function parseArgType(where: string, declared: unknown): ArgType {
+  if (!(ARG_TYPES as readonly unknown[]).includes(declared)) {
+    throw new Error(
+      `${where} is ${JSON.stringify(declared)}, which is not an ArgType; declare one of ` +
+        `${ARG_TYPES.join(", ")}`,
+    );
+  }
+  return declared as ArgType;
 }
 
 // [LAW:types-are-the-program] `isT` may be left at its string default only
@@ -1163,18 +1176,14 @@ export class Engine<T> {
     // here, on the merged map — after overrides, so a consumer cannot
     // shadow a built-in with a malformed declaration. The gate then
     // derives counts from these declarations without re-checking them.
-    this.funcs = new Map(
-      Object.entries(
-        validateArgSpecs(
-          bindTruth(
-            {
-              ...defaultBuiltins(this.toString, this.isT, this.truthy),
-              ...(config.funcs ?? {}),
-            },
-            this.truthy,
-          ),
-        ),
-      ).map(([name, fn]) => [name, toCallee(fn)]),
+    this.funcs = parseRegistrations(
+      bindTruth(
+        {
+          ...defaultBuiltins(this.toString, this.isT, this.truthy),
+          ...(config.funcs ?? {}),
+        },
+        this.truthy,
+      ),
     );
   }
 
@@ -1675,11 +1684,9 @@ export class Engine<T> {
     if (head.type === "Identifier" && callee !== undefined) {
       return this.call(head.ident, callee, cmd.args.slice(1), piped, cmd.pos, scope, ctx, reads);
     }
-    // Not a call. A piped value it does not take was still consumed by the
-    // pipe; reported as text, the side that never under-reports.
-    if (piped.kind === "value") addProvenance(asText(reads), piped.provenance);
     if (head.type === "Identifier") throw this.funcNotFound(head.ident, head.pos, ctx);
-    if (cmd.args.length > 1) {
+    // Go's `notAFunction`: a primary takes no argument, piped or written.
+    if (cmd.args.length > 1 || piped.kind === "value") {
       throw new EvalError(
         `cannot apply arguments to a ${head.type} primary; only functions take arguments`,
         cmd.pos,
@@ -1709,21 +1716,25 @@ export class Engine<T> {
     reads: Reads,
   ): unknown {
     const { fn } = callee;
+    // Go refuses a call's argument count before evaluating any argument, so
+    // a refused call runs none of them and reports none of their marks: no
+    // mark can clear a count error.
+    const role = callee.admit(
+      name,
+      argNodes.length + (piped.kind === "value" ? 1 : 0),
+      pos,
+      ctx.source,
+    );
     // [LAW:dataflow-not-control-flow] Every argument reads through the
     // view its slot's role selects; `"computed"`'s view is today's single
-    // set. The piped value is taken in first, so a call refused below has
-    // still consumed it.
+    // set.
     const views: Record<SlotRole, Reads> = {
       computed: asText(reads),
       style: asStyle(reads),
       content: reads,
     };
-    const into = (i: number): Reads => views[callee.role(i)];
+    const into = (i: number): Reads => views[role(i)];
     if (piped.kind === "value") addProvenance(into(argNodes.length), piped.provenance);
-    // Go refuses a call's argument count before evaluating any argument,
-    // so a refused call runs none of them, and a role is only ever asked
-    // of a slot the declaration has.
-    admitArgCount(name, fn, argNodes.length + (piped.kind === "value" ? 1 : 0), pos, ctx.source);
     // [LAW:dataflow-not-control-flow] One dispatch path. Lazy funcs
     // receive thunks (so they can short-circuit), eager funcs receive
     // values — that's the only difference, and it's encoded in the
@@ -1742,7 +1753,7 @@ export class Engine<T> {
       const v = piped.value;
       args.push(lazy ? () => v : v);
     }
-    return this.invoke(name, fn, args, pos, ctx, reads);
+    return this.invoke(name, callee, args, pos, ctx, reads);
   }
 
   // [LAW:single-enforcer] Every call of a registered function — a command
@@ -1750,14 +1761,14 @@ export class Engine<T> {
   // error reported at the call site here, and nowhere else.
   private invoke(
     name: string,
-    fn: TemplateFunc,
+    { fn, spec }: Callee,
     args: unknown[],
     pos: Pos,
     ctx: EvalContext<T>,
     reads: Reads,
   ): unknown {
     try {
-      checkArgTypes(name, fn, args, pos, ctx.source, this.toString, this.fromString, this.isT);
+      checkArgTypes(name, spec, args, pos, ctx.source, this.toString, this.fromString, this.isT);
     } catch (e) {
       // The gate's own errors are positioned already; a failure it meets
       // while probing (a cyclic structure) is reported at the call as Go
@@ -1779,8 +1790,9 @@ export class Engine<T> {
       // [LAW:dataflow-not-control-flow] The gate and the error path below
       // are the same for every call; `include` differs only in which body
       // runs, because its body is a render the evaluator owns.
-      // The call's own marks may change its text: what it returns is its
-      // own to compute.
+      // The call's own marks join its result's text — the text side of
+      // whichever view the enclosing argument's role chose, so a call in a
+      // `"style"` argument still reaches the outer result as style.
       result = readCarrier(
         isInclude(fn)
           ? this.include(name, args[0] as string, args[1], pos, ctx, reads)
@@ -2152,7 +2164,7 @@ function checkArgTypes(
 //
 // No `Math.max(0, …)` floor is needed for the `"variadic"` subtraction:
 // a variadic registration declaring no slots is rejected at construct
-// time by `validateArgSpecs`, so `argTypes.length` is at least 1 here.
+// time by `parseRegistrations`, so `argTypes.length` is at least 1 here.
 function acceptedArgCount(argTypes: readonly ArgSlot[], arity: Arity): ArgCount {
   switch (arity.kind) {
     case "exact":
@@ -2177,7 +2189,7 @@ function acceptedArgCount(argTypes: readonly ArgSlot[], arity: Arity): ArgCount 
 // guarded here: `"exact"` is never asked for a slot past the end, since
 // the count check in `enforceArgTypes` pinned `values.length ===
 // argTypes.length`; `"variadic"` and `"alternating"` always have a slot
-// to index, since `validateArgSpecs` rejects either kind with none.
+// to index, since `parseRegistrations` rejects either kind with none.
 function makeSlotLookup(argTypes: readonly ArgSlot[], arity: Arity): (i: number) => ArgType {
   const slotOf = makeSlotIndex(argTypes.length, arity);
   return (i) => slotType(argTypes[slotOf(i)] as ArgSlot);
@@ -2198,20 +2210,36 @@ function makeSlotIndex(slots: number, arity: Arity): (i: number) => number {
 }
 
 /**
- * A registration as the engine calls it: the func, and the role of each
- * argument, read off its slots once when the engine is built.
+ * A registration as the engine calls it: the func, the gate's spec over
+ * its parsed slot types, and the admission that yields each argument's
+ * role.
  */
 interface Callee {
   readonly fn: TemplateFunc;
-  // Total over every count `admitArgCount` admits, which is the only
-  // count it is asked about.
-  readonly role: (i: number) => SlotRole;
+  readonly spec: ArgSpec;
+  // [LAW:parse-dont-validate] Refuses a count the declaration does not
+  // accept; the role lookup it returns is total over the count it
+  // admitted, which is the only way to get one.
+  readonly admit: (name: string, count: number, pos: Pos, src: string | undefined) => RoleOf;
 }
 
-function toCallee(fn: TemplateFunc): Callee {
-  const roles = fn.argTypes.map(slotRole);
-  const slotOf = makeSlotIndex(roles.length, fn.arity);
-  return { fn, role: (i) => roles[slotOf(i)] as SlotRole };
+type RoleOf = (i: number) => SlotRole;
+
+function toCallee(fn: TemplateFunc, slots: readonly Slot[]): Callee {
+  const spec: ArgSpec = { argTypes: slots.map((s) => s.type), arity: fn.arity };
+  const roles = slots.map((s) => s.role);
+  const slotOf = makeSlotIndex(slots.length, fn.arity);
+  // Total for every admitted count: `slotOf` maps each admitted index to a
+  // declared slot.
+  const roleOf: RoleOf = (i) => roles[slotOf(i)] as SlotRole;
+  return {
+    fn,
+    spec,
+    admit: (name, count, pos, src) => {
+      admitArgCount(name, spec, count, pos, src);
+      return roleOf;
+    },
+  };
 }
 
 // [LAW:single-enforcer] Whether a read keeps the value's split: only a
@@ -2366,7 +2394,7 @@ function matchesArgType(
       // `never`, so the editor sees the missed case at compile time.
       // The `throw` is unreachable from an engine: a declaration that
       // casts past `ArgType` is rejected at construct time by
-      // `validateArgSpecs`, so no template can drive an unknown kind
+      // `parseRegistrations`, so no template can drive an unknown kind
       // here (template-arity-n2j.7ve moved that check off the render
       // path, where it escaped as a raw, positionless `Error`). It
       // stays as the runtime floor for a direct deep-import caller,
