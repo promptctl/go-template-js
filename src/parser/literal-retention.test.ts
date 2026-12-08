@@ -1,4 +1,7 @@
-import { getHeapSnapshot } from "node:v8";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { writeHeapSnapshot } from "node:v8";
 import { describe, expect, it } from "vitest";
 import { parse } from "./parser.js";
 
@@ -19,8 +22,17 @@ interface HeapSnapshot {
   readonly strings: readonly string[];
 }
 
-async function takeHeapSnapshot(): Promise<HeapSnapshot> {
-  return JSON.parse(await new Response(getHeapSnapshot()).text()) as HeapSnapshot;
+// Through a file, not v8.getHeapSnapshot()'s stream: on Node 20.19 (the
+// engines floor) that stream yields nothing for minutes, while the file is
+// written in a fraction of a second on every supported Node.
+function takeHeapSnapshot(): HeapSnapshot {
+  const dir = mkdtempSync(join(tmpdir(), "literal-retention-"));
+  try {
+    const file = writeHeapSnapshot(join(dir, "parsed.heapsnapshot"));
+    return JSON.parse(readFileSync(file, "utf8")) as HeapSnapshot;
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 }
 
 // The snapshot's own description of its layout, read loudly: a field or type
@@ -112,7 +124,7 @@ function reachableNodeTypes(snap: HeapSnapshot, probeKey: string): Map<string, n
 }
 
 describe("parse — what a parsed template retains for its string literals", () => {
-  it("holds no concatenated (cons) string for any interpreted literal, with or without escapes", async () => {
+  it("holds no concatenated (cons) string for any interpreted literal, with or without escapes", () => {
     // Every literal is past V8's 13-character threshold, below which
     // concatenation copies instead of building a cons node.
     const name = "a define name long enough to build a rope";
@@ -125,7 +137,7 @@ describe("parse — what a parsed template retains for its string literals", () 
     const probeKey = `literal-retention-probe-${Math.random()}`;
     const probe = { [probeKey]: probeKey, parsed: parse(source) };
 
-    const counts = reachableNodeTypes(await takeHeapSnapshot(), probeKey);
+    const counts = reachableNodeTypes(takeHeapSnapshot(), probeKey);
 
     // The walk reached the parsed literals: the template holds strings.
     expect(counts.get("string")).toBeGreaterThan(0);
@@ -133,5 +145,5 @@ describe("parse — what a parsed template retains for its string literals", () 
     expect(counts.get("concatenated string")).toBe(0);
     // Reading `probe` after the snapshot keeps it alive through it.
     expect(probe.parsed.root.nodes.length).toBeGreaterThan(0);
-  }, 60_000);
+  });
 });

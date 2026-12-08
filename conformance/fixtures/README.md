@@ -58,6 +58,12 @@ shape).
 - `controlflow` — if / range / with / define / template / block constructs
 - `builtin` — Go template runtime built-ins (eq/lt/and/len/index/slice/printf/call/...)
 - `sprig` — Sprig-subset functions (one per category, plus highlights)
+- `template` — what a `{{template}}` invocation hands its body (`$`, dot)
+- `execute` — rendering one define by name (`config.json` `execute`)
+- `include` — Helm's `include`
+- `literal` — string and character literals decoded to Go's values
+- `delims` — custom action delimiters (`config.json` `delims`)
+- `missingkey` — the missing-key policy
 - `edge` — whitespace trim, comments, deeply nested, etc.
 - `typed` — generic-T fragment behaviour (uses `tagAs`)
 - `negative` — fixtures asserting a template is refused: the

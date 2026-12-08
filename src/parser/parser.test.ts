@@ -304,6 +304,68 @@ describe("parse — literals", () => {
     if (c?.type !== "Number") throw new Error("expected Number");
     expect(c.intValue).toBe(BigInt("x".codePointAt(0) ?? 0));
   });
+
+  // Go refuses each of these in parse, not execute, at the escape (or, for a
+  // character constant holding two characters, at the constant). The corpus
+  // pins Go's words (negative-literal-*); this pins where and when.
+  it.each([
+    ['"\\q"', "invalid syntax", "\\q", 5],
+    ['"a\\\'b"', "invalid syntax", "\\'", 6],
+    ["'\\\"'", "invalid syntax", '\\"', 5],
+    ['"\\xZZ"', "invalid syntax", "\\xZZ", 5],
+    ['"\\x4"', "invalid syntax", "\\x4", 5],
+    ['"\\x4\\x41"', "invalid syntax", "\\x4\\", 5],
+    ['"\\400"', "invalid syntax", "\\400", 5],
+    ['"\\08"', "invalid syntax", "\\08", 5],
+    ['"\\uD800"', "invalid syntax", "\\uD800", 5],
+    ['"\\u+123"', "invalid syntax", "\\u+123", 5],
+    ['"\\U00110000"', "invalid syntax", "\\U00110000", 5],
+    ["''", "invalid syntax", "", 5],
+    ["'ab'", "malformed character constant: 'ab'", "'ab'", 4],
+  ])("refuses %s at parse: %s, found %j at column %i", (literal, message, found, column) => {
+    let err: unknown;
+    try {
+      parse(`{{ ${literal} }}`);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ParseError);
+    expect((err as ParseError).message).toBe(message);
+    expect((err as ParseError).found).toBe(found);
+    expect((err as ParseError).pos).toEqual({ line: 1, column, offset: column - 1 });
+  });
+
+  const literalValue = (source: string) => {
+    const action = parse(source).root.nodes[0];
+    assertNode(action, "Action");
+    return action.pipe.cmds[0]?.args[0];
+  };
+
+  // A leading U+FEFF is a rune like any other (Go: "﻿hi" is three runes),
+  // however it is written.
+  it.each([
+    ['"\\ufeffhi"', "an escape"],
+    ['"\\xef\\xbb\\xbfhi"', "its UTF-8 bytes"],
+    ['"﻿hi"', "the character itself"],
+    ["`﻿hi`", "the character itself, raw"],
+  ])("keeps a leading U+FEFF in %s (%s)", (literal) => {
+    const s = literalValue(`{{ ${literal} }}`);
+    if (s?.type !== "String") throw new Error("expected String");
+    expect(s.value).toBe("﻿hi");
+  });
+
+  // A lone surrogate is UTF-16's ill-formed text; Go's strconv.UnquoteChar
+  // reads ill-formed UTF-8 as U+FFFD, in a string and a character constant
+  // alike. A raw string keeps its text, as Go keeps a raw string's bytes.
+  it("reads a lone surrogate in an interpreted literal as U+FFFD", () => {
+    const s = literalValue('{{ "a\ud800b" }}');
+    if (s?.type !== "String") throw new Error("expected String");
+    expect(s.value).toBe("a�b");
+
+    const c = literalValue("{{ '\udc00' }}");
+    if (c?.type !== "Number") throw new Error("expected Number");
+    expect(c.intValue).toBe(0xfffdn);
+  });
 });
 
 describe("parse — edge cases from ticket", () => {

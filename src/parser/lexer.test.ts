@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ParseError } from "./errors.js";
 import { type Token, type TokenType, tokenize } from "./lexer.js";
 
 const types = (toks: readonly Token[]): TokenType[] => toks.map((t) => t.type);
@@ -149,14 +150,6 @@ describe("tokenize — string literals", () => {
     // Final RightDelim still emitted normally.
     expect(toks[toks.length - 2]?.type).toBe("RightDelim");
   });
-
-  it("rejects unterminated interpreted string", () => {
-    expect(() => tokenize('{{ "no end ')).toThrow(/unterminated string/);
-  });
-
-  it("rejects newline inside interpreted string", () => {
-    expect(() => tokenize('{{ "no\n')).toThrow(/newline in interpreted string/);
-  });
 });
 
 describe("tokenize — char (rune) literals", () => {
@@ -171,9 +164,31 @@ describe("tokenize — char (rune) literals", () => {
     const c = toks.find((t) => t.type === "Char");
     expect(c?.value).toBe("'\\n'");
   });
+});
 
-  it("rejects unterminated rune literal", () => {
-    expect(() => tokenize("{{ 'x ")).toThrow(/unterminated rune/);
+// Go's lexer (text/template/parse lex.go: lexQuote, lexRawQuote, lexChar)
+// refuses a literal left open, in these words, wherever the opening quote is.
+describe("tokenize — a literal left open", () => {
+  it.each([
+    ['{{ "no end ', "unterminated quoted string", "end of input"],
+    ['{{ "no\nend" }}', "unterminated quoted string", "newline"],
+    ['{{ "a\\', "unterminated quoted string", "end of input"],
+    ['{{ "a\\\nb" }}', "unterminated quoted string", "newline"],
+    ["{{ 'x ", "unterminated character constant", "end of input"],
+    ["{{ 'x\n' }}", "unterminated character constant", "newline"],
+    ["{{ '\\\n' }}", "unterminated character constant", "newline"],
+    ["{{ `no end ", "unterminated raw quoted string", "end of input"],
+  ])("%j: %s at %s", (source, message, found) => {
+    let err: unknown;
+    try {
+      tokenize(source);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ParseError);
+    expect((err as ParseError).message).toBe(message);
+    expect((err as ParseError).found).toBe(found);
+    expect((err as ParseError).pos).toEqual({ line: 1, column: 4, offset: 3 });
   });
 });
 

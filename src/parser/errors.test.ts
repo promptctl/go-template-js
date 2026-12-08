@@ -144,7 +144,7 @@ describe("ParseError — curated scenarios from the parser", () => {
   });
 
   it("flags an unterminated string literal", () => {
-    expect(() => parse('{{ "no end ')).toThrow(/unterminated string/);
+    expect(() => parse('{{ "no end ')).toThrow(/unterminated quoted string/);
   });
 
   it("flags an empty action", () => {
