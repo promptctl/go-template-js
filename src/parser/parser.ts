@@ -738,7 +738,7 @@ function varFromToken(t: Token): VariableNode {
   };
 }
 
-function splitVariableIdents(value: string): string[] {
+function splitVariableIdents(value: string): [string, ...string[]] {
   // `$name.x.y` → ["$name", "x", "y"]; `$` → ["$"]
   const dotIdx = value.indexOf(".");
   if (dotIdx === -1) return [value];

@@ -104,7 +104,7 @@ export interface FieldNode extends NodeBase<"Field"> {
  * accesses.
  */
 export interface VariableNode extends NodeBase<"Variable"> {
-  readonly idents: readonly string[];
+  readonly idents: readonly [string, ...string[]];
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MissingFieldError, TypeMismatchError } from "../errors.js";
+import { FuncNotFoundError, MissingFieldError, TypeMismatchError } from "../errors.js";
 import { EvalError } from "./errors.js";
 import {
   createEngine,
@@ -322,6 +322,15 @@ describe("evaluator — generic over T", () => {
 describe("evaluator — function dispatch failures", () => {
   it("throws FuncNotFoundError for an unregistered function", () => {
     expect(() => renderString("{{ totallymadeup }}", null)).toThrow(/is not registered/);
+  });
+
+  it.each([
+    "constructor",
+    "hasOwnProperty",
+    "__proto__",
+  ])("a name only Object.prototype has is not registered: %s", (name) => {
+    expect(() => renderString(`{{ ${name} }}`, null)).toThrow(FuncNotFoundError);
+    expect(() => renderString(`{{ "x" | ${name} }}`, null)).toThrow(FuncNotFoundError);
   });
 });
 
