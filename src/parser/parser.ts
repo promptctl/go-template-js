@@ -817,87 +817,79 @@ function decodeStringLiteral(raw: string, pos: Pos, source: string): string {
   if (raw.startsWith("`")) {
     return raw.slice(1, -1);
   }
-  // Interpreted string: process escapes.
-  let out = "";
-  for (let i = 1; i < raw.length - 1; i++) {
-    const c = raw[i];
-    if (c !== "\\") {
-      out += c;
-      continue;
-    }
-    const next = raw[++i];
-    switch (next) {
-      case "n":
-        out += "\n";
-        break;
-      case "t":
-        out += "\t";
-        break;
-      case "r":
-        out += "\r";
-        break;
-      case "\\":
-        out += "\\";
-        break;
-      case '"':
-        out += '"';
-        break;
-      case "'":
-        out += "'";
-        break;
-      case "a":
-        out += "\x07";
-        break;
-      case "b":
-        out += "\b";
-        break;
-      case "f":
-        out += "\f";
-        break;
-      case "v":
-        out += "\v";
-        break;
-      case "0":
-      case "1":
-      case "2":
-      case "3":
-      case "4":
-      case "5":
-      case "6":
-      case "7": {
-        // Octal — 3 digits total including the `next`.
-        const digits = next + (raw[i + 1] ?? "") + (raw[i + 2] ?? "");
-        i += 2;
-        out += String.fromCodePoint(Number.parseInt(digits, 8));
-        break;
-      }
-      case "x": {
-        const digits = (raw[i + 1] ?? "") + (raw[i + 2] ?? "");
-        i += 2;
-        out += String.fromCodePoint(Number.parseInt(digits, 16));
-        break;
-      }
-      case "u": {
-        const digits = raw.slice(i + 1, i + 5);
-        i += 4;
-        out += String.fromCodePoint(Number.parseInt(digits, 16));
-        break;
-      }
-      case "U": {
-        const digits = raw.slice(i + 1, i + 9);
-        i += 8;
-        out += String.fromCodePoint(Number.parseInt(digits, 16));
-        break;
-      }
-      default:
-        throw new ParseError(`bad escape sequence \\${next}`, pos, {
-          expected: "valid escape sequence",
-          found: `\\${next}`,
-          source,
-        });
-    }
+  // Interpreted string: the runs between escapes are slices of the source and
+  // each escape is its decoded text; one join flattens them. Appending char by
+  // char (`out += c`) would leave V8 a cons-string (rope) node per character,
+  // retained for the parsed template's lifetime.
+  const close = raw.length - 1;
+  const chunks: string[] = [];
+  let i = 1;
+  for (let slash = raw.indexOf("\\", i); slash !== -1; slash = raw.indexOf("\\", i)) {
+    chunks.push(raw.slice(i, slash));
+    const escape = decodeEscape(raw, slash + 1, pos, source);
+    chunks.push(escape.text);
+    i = escape.next;
   }
-  return out;
+  chunks.push(raw.slice(i, close));
+  return chunks.join("");
+}
+
+// One decoded escape: its text, and the index of the first character after it.
+interface Escape {
+  readonly text: string;
+  readonly next: number;
+}
+
+// Decodes the escape whose letter sits at raw[at], just past its backslash.
+type EscapeDecoder = (raw: string, at: number) => Escape;
+
+// A single-letter escape standing for one fixed character.
+const letterEscape =
+  (text: string): EscapeDecoder =>
+  (_raw, at) => ({ text, next: at + 1 });
+
+// A numeric escape: `width` digits in `radix` starting `offset` past the
+// letter, naming one code point. Octal's letter is its own first digit.
+const codePointEscape =
+  (offset: number, width: number, radix: number): EscapeDecoder =>
+  (raw, at) => {
+    const start = at + offset;
+    const end = start + width;
+    return { text: String.fromCodePoint(Number.parseInt(raw.slice(start, end), radix)), next: end };
+  };
+
+const octalEscape = codePointEscape(0, 3, 8);
+
+// Go's escape sequences in an interpreted string literal, by the letter after
+// the backslash.
+const ESCAPES: ReadonlyMap<string, EscapeDecoder> = new Map([
+  ["n", letterEscape("\n")],
+  ["t", letterEscape("\t")],
+  ["r", letterEscape("\r")],
+  ["\\", letterEscape("\\")],
+  ['"', letterEscape('"')],
+  ["'", letterEscape("'")],
+  ["a", letterEscape("\x07")],
+  ["b", letterEscape("\b")],
+  ["f", letterEscape("\f")],
+  ["v", letterEscape("\v")],
+  ...[..."01234567"].map((digit): [string, EscapeDecoder] => [digit, octalEscape]),
+  ["x", codePointEscape(1, 2, 16)],
+  ["u", codePointEscape(1, 4, 16)],
+  ["U", codePointEscape(1, 8, 16)],
+]);
+
+function decodeEscape(raw: string, at: number, pos: Pos, source: string): Escape {
+  const letter = raw.charAt(at);
+  const decode = ESCAPES.get(letter);
+  if (decode === undefined) {
+    throw new ParseError(`bad escape sequence \\${letter}`, pos, {
+      expected: "valid escape sequence",
+      found: `\\${letter}`,
+      source,
+    });
+  }
+  return decode(raw, at);
 }
 
 function decodeRuneLiteral(raw: string, pos: Pos, source: string): number {
