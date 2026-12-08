@@ -76,8 +76,9 @@ export function marked(value: unknown, ...marks: unknown[]): Marked {
   return createMarked(value, marks);
 }
 
-/** The producer promises these are all successful string values across its marked changes. */
 const palettes = new WeakMap<Marked, readonly string[]>();
+/** Across changes to these marks the producer must always succeed and return a
+ * string in alternatives. Use marked() when those changes can make it throw. */
 export function markedStrings(
   value: string,
   alternatives: readonly string[],

@@ -402,7 +402,12 @@ export type ArgSlot =
   | {
       readonly type: ArgType;
       readonly role: ArgRole;
-      readonly accepts?: (candidate: string) => boolean;
+      readonly accepts?: never;
+    }
+  | {
+      readonly type: "string";
+      readonly role: "style";
+      readonly accepts: (candidate: string) => boolean;
     };
 
 // The role of a slot declared with none.
@@ -1756,12 +1761,12 @@ export class Engine<T> {
       if (fn === this.printf && i === 1) substitutions = input.strings;
       if (typeof slot !== "function") {
         addProvenance(views[slot], input);
-      } else if (input.strings?.every(slot)) {
+      } else if (input.strings?.every((candidate) => slot(candidate))) {
         addProvenance(views.style, input);
       } else {
         addProvenance(views.computed, input);
         const marks = allMarks(input);
-        if (marks.size) ctx.decided(marks);
+        if (marks.size) ctx.decided(unionMarks(marks, ctx.marks));
       }
     };
     if (piped.kind === "value") consume(argNodes.length, piped.provenance);

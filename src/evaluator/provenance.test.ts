@@ -735,7 +735,9 @@ describe("partial style sinks", () => {
     let number = 250;
     let calls = 0;
     const wakes: unknown[] = [];
-    const accepts = (s: string) => /^(bold )?(red|blue|color\(250\))$/.test(s);
+    const painted: unknown[] = [];
+    const accepts = (s: string, unary = true) =>
+      unary === true && /^(bold )?(red|blue|color\(250\))$/.test(s);
     const engine = createEngine<string>({
       fromString: (s) => s,
       funcs: {
@@ -763,7 +765,7 @@ describe("partial style sinks", () => {
         },
       },
       emitted: (s, marks, styleOnly) => {
-        for (const m of marks) if (!styleOnly.has(m)) wakes.push(m);
+        for (const m of marks) if (styleOnly.has(m)) painted.push(m);
         return s;
       },
       decided: (marks) => wakes.push(...marks),
@@ -771,6 +773,7 @@ describe("partial style sinks", () => {
     return {
       run: (src: string) => engine.parse(src).evaluate({}),
       wakes,
+      painted,
       advance: () => {
         number = 256;
       },
@@ -785,11 +788,12 @@ describe("partial style sinks", () => {
     const h = host();
     expect(h.run(src)).toEqual(["x"]);
     expect(h.wakes).toEqual([]);
+    expect(h.painted).toEqual([STEPPED]);
   });
   it("reports a numeric dependency on the successful frame before parse failure", () => {
     const h = host();
-    const src = '{{ paint (printf "color(%.0f)" (number)) }}';
-    expect(h.run(src)).toEqual(["x"]);
+    const src = '{{ $unused := paint (printf "color(%.0f)" (number)) }}';
+    expect(h.run(src)).toEqual([]);
     expect(h.wakes).toContain(TWEEN);
     h.advance();
     expect(() => h.run(src)).toThrow("invalid paint");

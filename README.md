@@ -189,7 +189,8 @@ A bare `ArgType` slot is one the result's text may be computed from. A slot with
 For a partial string style slot, declare `{ type: "string", role: "style", accepts }`.
 Supply a pure, total predicate that returns true only for strings the sink always accepts.
 A producer can return `markedStrings(current, alternatives, ...marks)` when the alternatives
-cover all its values as those marks change. Whole bindings and template dot preserve this
+cover all its values and the producer always succeeds as those marks change. A producer
+that can throw as they change uses ordinary `marked`. Whole bindings and template dot preserve this
 domain. The builtin `printf` also preserves it for one string substituted into a literal
 format containing exactly one percent sign and a plain `%s`. Other computations discard
 the proof. If the domain is unknown or any alternative might fail, the evaluation reports
