@@ -41,6 +41,7 @@ export {
   TypeMismatchError,
 } from "./errors.js";
 export {
+  type ArgRole,
   type ArgType,
   type Arity,
   createEngine,

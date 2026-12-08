@@ -57,7 +57,23 @@ import {
 } from "./builtins.js";
 import { isInclude } from "./include.js";
 import { isLazy } from "./lazy.js";
-import { Marked, type Marks, NO_MARKS, readCarrier, unionMarks } from "./marks.js";
+import {
+  addProvenance,
+  allMarks,
+  asStyle,
+  asText,
+  Marked,
+  type Marks,
+  NO_MARKS,
+  NO_PROVENANCE,
+  newReads,
+  type Provenance,
+  type Reads,
+  readCarrier,
+  styleOnly,
+  unionMarks,
+  withArm,
+} from "./marks.js";
 import {
   assignVar,
   type Binding,
@@ -343,7 +359,40 @@ export interface TemplateFunc {
    * without declaring it reports late.
    */
   readonly writes?: true;
+  /**
+   * How each argument reaches the result's text, one entry per `argTypes`
+   * slot; an argument takes its slot's role exactly as it takes its
+   * slot's type. Omitted: every slot is `"computed"`, which is true of
+   * nearly every func. See `ArgRole`.
+   *
+   * [LAW:types-are-the-program] Whether a mark can change what is printed
+   * is a fact about the func, so it is declared rather than guessed: the
+   * engine follows marks through calls but cannot see inside a body. A
+   * body whose result text does depend on an argument it declares
+   * `"style"`, or changes the text of a `"content"` one, reports a mark
+   * that changes the text as one that does not.
+   */
+  readonly argRoles?: readonly ArgRole[];
 }
+
+/**
+ * How an argument reaches its func's result text, which decides on which
+ * side of `EngineConfig.emitted` a mark on the argument is reported.
+ *
+ * - `"computed"` — the result's text may be computed from it (`eq`,
+ *   `printf`, `len`, `upper`). Its marks may change the text.
+ * - `"style"` — the result's text never depends on it: it changes only
+ *   how the text looks, as the colour of `fg` or the URL of `link` does.
+ *   Its marks, however they reached the argument, reach the result as
+ *   marks that cannot change the text.
+ * - `"content"` — the result's text is this argument's text, unchanged:
+ *   the text that `fg` or `bold` styles. Its marks keep the side they
+ *   arrived on, so `bold (fg (pulse) "x")` still reports `pulse` as
+ *   unable to change the text.
+ */
+export type ArgRole = (typeof ARG_ROLES)[number];
+
+const ARG_ROLES = ["computed", "style", "content"] as const;
 
 export type FuncMap = Record<string, TemplateFunc>;
 
@@ -518,6 +567,28 @@ function validateArgSpecs(funcs: FuncMap): FuncMap {
           `argTypes); declare the slots the Go signature has, or use { kind: "exact" }`,
       );
     }
+    if (fn.argRoles !== undefined && fn.argRoles.length !== fn.argTypes.length) {
+      throw new Error(
+        `EngineConfig.funcs.${name}: argRoles has ${fn.argRoles.length} entries for ` +
+          `${fn.argTypes.length} argTypes; declare one role per slot`,
+      );
+    }
+    fn.argRoles?.forEach((role, slot) => {
+      if (!(ARG_ROLES as readonly string[]).includes(role)) {
+        throw new Error(
+          `EngineConfig.funcs.${name}: argRoles[${slot}] is ${JSON.stringify(role)}, ` +
+            `which is not an ArgRole; declare one of ${ARG_ROLES.join(", ")}`,
+        );
+      }
+    });
+    // `include`'s first argument picks the define and its result is a
+    // render the engine owns, so no role but the default is true of it.
+    if (fn.argRoles !== undefined && isInclude(fn)) {
+      throw new Error(
+        `EngineConfig.funcs.${name}: include declares no argRoles; its name argument ` +
+          `chooses which text it renders`,
+      );
+    }
     if (
       fn.arity.kind === "alternating" &&
       (!Number.isSafeInteger(fn.arity.minimum) || fn.arity.minimum < 0)
@@ -639,8 +710,15 @@ interface EngineConfigFields<T> extends Partial<OutputComposition<T>> {
    * never late, and a mark bound somewhere nobody reads is not reported.
    * Called for every emission, an empty set included. Default: returns
    * `value` unchanged.
+   *
+   * `styleOnly` is the part of `marks` that reached `value` only through
+   * `"style"` arguments (passed on by `"content"` ones; see `ArgRole`):
+   * none of them can have changed the emitted text, only how it looks.
+   * Every other mark in `marks` may have changed the text. `marks` is the
+   * same set whatever funcs declare, so a hook that reads only `marks`
+   * misses nothing; with no `argRoles` registered, `styleOnly` is empty.
    */
-  readonly emitted?: (value: T, marks: ReadonlySet<unknown>) => T;
+  readonly emitted?: (value: T, marks: ReadonlySet<unknown>, styleOnly: ReadonlySet<unknown>) => T;
   /**
    * Called once each time an `if`/`with`/`range` pipe is evaluated,
    * before either arm runs — so a decision whose taken arm emits nothing
@@ -665,7 +743,7 @@ interface EvalContext<T> {
   // Where a fragment goes once produced. The root evaluation's sink
   // pushes through `emitted` onto the output; `include`'s sink captures
   // the fragment for composition. A later action can emit the composed T.
-  readonly emit: (value: T, marks: Marks) => void;
+  readonly emit: (value: T, provenance: Provenance) => void;
   // Where a decision's marks go. The root's sink is the engine's `decided`;
   // `include`'s also joins them to its result, which hangs on every
   // decision its body made, an arm that emitted nothing included.
@@ -700,9 +778,17 @@ const CONTINUE_SIGNAL = Object.freeze({ kind: "continue" as const });
 // calls when a function legitimately returned `undefined`. The
 // discriminator now drives the append decision; the value (including
 // `undefined`) flows through unchanged.
-type Piped = { readonly kind: "none" } | { readonly kind: "value"; readonly value: unknown };
+type Piped =
+  | { readonly kind: "none" }
+  | { readonly kind: "value"; readonly value: unknown; readonly piped: Provenance };
 
 const NO_PIPE: Piped = { kind: "none" };
+
+// What a value bound by a construct depends on: only the decisions that
+// chose it, and those may change its text.
+function armOnly(arm: { readonly marks: Marks }): Provenance {
+  return { text: arm.marks, style: NO_MARKS };
+}
 
 // The one wording for a by-name render whose name nothing defines, whether
 // a template or the host asked.
@@ -1013,7 +1099,7 @@ export class Engine<T> {
   // [LAW:dataflow-not-control-flow] Always called; an unconfigured hook is
   // the identity / no-op, so provenance is one path whether or not anyone
   // listens.
-  private readonly emitted: (value: T, marks: Marks) => T;
+  private readonly emitted: (value: T, marks: Marks, styleOnly: Marks) => T;
   private readonly decided: (marks: Marks) => void;
 
   constructor(config: EngineConfig<T>) {
@@ -1140,9 +1226,10 @@ export class Engine<T> {
     body: (root: Scope, ctx: EvalContext<T>) => void,
   ): T[] {
     const out: T[] = [];
-    const root = rootScope({ value: scope, marks: NO_MARKS });
+    const root = rootScope({ value: scope, provenance: NO_PROVENANCE });
     const ctx: EvalContext<T> = {
-      emit: (value, marks) => out.push(this.emitted(value, marks)),
+      emit: (value, provenance) =>
+        out.push(this.emitted(value, allMarks(provenance), styleOnly(provenance))),
       decided: this.decided,
       defines: parsed.defines,
       source: parsed.source,
@@ -1166,7 +1253,7 @@ export class Engine<T> {
   private evalNode(node: Node, scope: Scope, ctx: EvalContext<T>): void {
     switch (node.type) {
       case "Text":
-        ctx.emit(this.fromString(node.text), ctx.marks);
+        ctx.emit(this.fromString(node.text), { text: ctx.marks, style: NO_MARKS });
         return;
       case "Comment":
         return;
@@ -1179,7 +1266,7 @@ export class Engine<T> {
           // (`{{ $x := pipe }}`) contribute no output — they're pure
           // assignment statements. Only assignment-free actions emit.
           if (node.pipe.decls.length === 0) {
-            ctx.emit(this.lift(value, node.pos, ctx.source), unionMarks(reads, ctx.marks));
+            ctx.emit(this.lift(value, node.pos, ctx.source), withArm(reads, ctx.marks));
           }
         });
         return;
@@ -1257,7 +1344,7 @@ export class Engine<T> {
     const { value, reads } = this.read(ctx, (r) => this.evalPipe(node.pipe, frame, ctx, r));
     const arm = this.decide(reads, ctx, frame, node);
     if (this.truthy(value)) {
-      this.evalList(node.list, pushScope(frame, { value, marks: arm.marks }), arm);
+      this.evalList(node.list, pushScope(frame, { value, provenance: armOnly(arm) }), arm);
     } else if (node.elseList) {
       this.evalList(node.elseList, frame, arm);
     }
@@ -1275,6 +1362,10 @@ export class Engine<T> {
     const { value, reads } = this.read(ctx, (r) => this.evalPipe(node.pipe, rangeScope, ctx, r));
     const arm = this.decide(reads, ctx, rangeScope, node);
     const { decls, isAssign } = node.pipe;
+    // Whether a decl ends as the whole ranged value or as its last key or
+    // element hangs on the enumeration, which reads the value's shape — a
+    // T's style keys included — so the decision's marks mark it too.
+    for (const decl of decls) markVar(rangeScope, decl.idents[0] ?? "$", arm.marks);
 
     const entries = enumerateForRange(value);
     // [LAW:single-enforcer] Two catch boundaries, exactly mirroring
@@ -1305,10 +1396,10 @@ export class Engine<T> {
         // depends on what the range pipe read.
         // The last decl takes the element; a first of two takes the key.
         decls.forEach((decl, i) => {
-          const binding = { value: i === decls.length - 1 ? item : key, marks: arm.marks };
+          const binding = { value: i === decls.length - 1 ? item : key, provenance: armOnly(arm) };
           this.bind(rangeScope, decl, isAssign, binding, ctx);
         });
-        const child = pushScope(rangeScope, { value: item, marks: arm.marks });
+        const child = pushScope(rangeScope, { value: item, provenance: armOnly(arm) });
         try {
           this.evalList(node.list, child, arm);
         } catch (e) {
@@ -1379,29 +1470,33 @@ export class Engine<T> {
 
   // Helm's `include`: the define renders into a capture instead of the
   // output, and the composed T is the call's value. What the body's fragments
-  // depend on is what that value depends on, so their marks join `reads`.
+  // depend on is what that value depends on, so their marks join `reads`,
+  // each on its own side: composing keeps every part's text.
   private include(
     registered: string,
     name: string,
     data: unknown,
     pos: Pos,
     ctx: EvalContext<T>,
-    reads: Set<unknown>,
+    reads: Reads,
   ): T {
     const entry = this.definedEntry(name, pos, ctx);
     const parts: T[] = [];
-    const emit = (value: T, marks: Marks): void => {
+    const emit = (value: T, provenance: Provenance): void => {
       parts.push(value);
-      for (const mark of marks) reads.add(mark);
+      addProvenance(reads, provenance);
     };
     const decided = (marks: Marks): void => {
       ctx.decided(marks);
-      for (const mark of marks) reads.add(mark);
+      for (const mark of marks) reads.text.add(mark);
     };
     // The dot depends on everything the call has read so far, its data
     // argument included: a mark is reported early, never late. A snapshot:
     // `reads` keeps growing as the body emits.
-    const dot = { value: data, marks: new Set([...reads, ...ctx.marks]) };
+    const dot = {
+      value: data,
+      provenance: { text: new Set([...allMarks(reads), ...ctx.marks]), style: NO_MARKS },
+    };
     try {
       this.renderDefine(name, entry, dot, pos, { ...ctx, emit, decided });
     } catch (e) {
@@ -1440,8 +1535,10 @@ export class Engine<T> {
   // whichever arm runs — an empty one, or none — the decision has already
   // said what it read, and every variable an arm may `=`-assign carries it,
   // since its value after the construct hangs on which arm ran.
-  private decide(reads: Marks, ctx: EvalContext<T>, frame: Scope, arms: Arms): EvalContext<T> {
-    const marks = unionMarks(ctx.marks, reads);
+  private decide(reads: Provenance, ctx: EvalContext<T>, frame: Scope, arms: Arms): EvalContext<T> {
+    // Truthiness and enumeration may read a T's style keys, so a decision
+    // depends on every mark its pipe read, style ones included.
+    const marks = unionMarks(ctx.marks, allMarks(reads));
     ctx.decided(marks);
     for (const name of this.assignedIn(arms)) markVar(frame, name, marks);
     return { ...ctx, marks };
@@ -1469,7 +1566,7 @@ export class Engine<T> {
     const { value, reads } = this.read(ctx, (r) =>
       pipe ? this.evalPipe(pipe, scope, ctx, r) : null,
     );
-    return { value, marks: unionMarks(reads, ctx.marks) };
+    return { value, provenance: withArm(reads, ctx.marks) };
   }
 
   // [LAW:single-enforcer] Every set of reads starts here, and so does the
@@ -1478,13 +1575,13 @@ export class Engine<T> {
   // output there is no cell to say so on, so its reads go to `decided`.
   private read(
     ctx: EvalContext<T>,
-    evaluate: (reads: Set<unknown>) => unknown,
-  ): { readonly value: unknown; readonly reads: Marks } {
-    const reads = new Set<unknown>();
+    evaluate: (reads: Reads) => unknown,
+  ): { readonly value: unknown; readonly reads: Provenance } {
+    const reads = newReads();
     try {
       return { value: evaluate(reads), reads };
     } catch (e) {
-      ctx.decided(unionMarks(reads, ctx.marks));
+      ctx.decided(unionMarks(allMarks(reads), ctx.marks));
       throw e;
     }
   }
@@ -1498,33 +1595,42 @@ export class Engine<T> {
   // value piped into it, the carrier its call returns — so a call's writes
   // depend on what its pipe consumed up to that call, not on what an
   // enclosing pipe read beside it.
-  private evalPipe(
-    pipe: PipeNode,
-    scope: Scope,
-    ctx: EvalContext<T>,
-    reads: Set<unknown>,
-  ): unknown {
+  private evalPipe(pipe: PipeNode, scope: Scope, ctx: EvalContext<T>, reads: Reads): unknown {
     if (pipe.cmds.length === 0) {
       throw new EvalError("empty pipeline", pipe.pos, { source: ctx.source });
     }
-    const inputs = new Set<unknown>();
+    // Each command collects into its own `Reads`, which the next command
+    // takes in with the piped value, through that argument's role; the
+    // last one is what the pipe's value depends on.
+    let piped: Provenance = NO_PROVENANCE;
+    let inputs = newReads();
     let value: unknown;
-    // The merge runs on every path, so a pipe that throws still hands
-    // `read` what it had consumed when it failed.
     try {
       value = this.evalCommand(pipe.cmds[0] as CommandNode, scope, ctx, NO_PIPE, inputs);
       for (let i = 1; i < pipe.cmds.length; i++) {
         const next = pipe.cmds[i] as CommandNode;
-        value = this.evalCommand(next, scope, ctx, { kind: "value", value }, inputs);
+        piped = inputs;
+        inputs = newReads();
+        value = this.evalCommand(next, scope, ctx, { kind: "value", value, piped }, inputs);
       }
+    } catch (e) {
+      // The failing command may not have taken in the piped value yet, and
+      // a throw reports only the union, so the piped marks join as text.
+      addProvenance(asText(reads), piped);
+      throw e;
     } finally {
-      for (const mark of inputs) reads.add(mark);
+      // On every path, so a pipe that throws still hands `read` what it
+      // had consumed when it failed.
+      addProvenance(reads, inputs);
     }
 
     // Apply variable declarations / assignments after the pipe is
-    // fully evaluated; `evalRange` rebinds them per iteration.
+    // fully evaluated; `evalRange` rebinds them per iteration. A binding
+    // takes the pipe's own provenance, never the view `reads` may be: a
+    // variable declared inside a `"style"` argument is still the value
+    // it was bound to.
     for (const decl of pipe.decls) {
-      this.bind(scope, decl, pipe.isAssign, { value, marks: unionMarks(inputs, ctx.marks) }, ctx);
+      this.bind(scope, decl, pipe.isAssign, { value, provenance: withArm(inputs, ctx.marks) }, ctx);
     }
     return value;
   }
@@ -1552,7 +1658,7 @@ export class Engine<T> {
     scope: Scope,
     ctx: EvalContext<T>,
     piped: Piped,
-    reads: Set<unknown>,
+    reads: Reads,
   ): unknown {
     if (cmd.args.length === 0) {
       throw new EvalError("empty command", cmd.pos, { source: ctx.source });
@@ -1567,6 +1673,8 @@ export class Engine<T> {
           { source: ctx.source },
         );
       }
+      // A piped value a primary does not take is still consumed by the pipe.
+      if (piped.kind === "value") addProvenance(asText(reads), piped.piped);
       return this.evalPrimary(head, scope, ctx, reads);
     }
 
@@ -1586,14 +1694,26 @@ export class Engine<T> {
     // funcs declare permissive slots (e.g. `"truthy"`) so the
     // validation is a no-op against thunks.
     const lazy = isLazy(fn);
-    const args: unknown[] = argNodes.map((n) =>
-      lazy ? () => this.evalPrimary(n, scope, ctx, reads) : this.evalPrimary(n, scope, ctx, reads),
-    );
+    // [LAW:dataflow-not-control-flow] Every argument reads through the
+    // view its role selects; an undeclared role is `"computed"`, whose
+    // view is today's single set.
+    const views: Record<ArgRole, Reads> = {
+      computed: asText(reads),
+      style: asStyle(reads),
+      content: reads,
+    };
+    const role = makeRoleLookup(fn);
+    const into = (i: number): Reads => views[role(i)];
+    const args: unknown[] = argNodes.map((n, i) => {
+      const r = into(i);
+      return lazy ? () => this.evalPrimary(n, scope, ctx, r) : this.evalPrimary(n, scope, ctx, r);
+    });
     // [LAW:dataflow-not-control-flow] The discriminator drives whether
     // the pipe value is appended; `undefined` flows through as a real
     // value when present, instead of colliding with "no pipe".
     if (piped.kind === "value") {
       const v = piped.value;
+      addProvenance(into(argNodes.length), piped.piped);
       args.push(lazy ? () => v : v);
     }
 
@@ -1609,7 +1729,7 @@ export class Engine<T> {
     args: unknown[],
     pos: Pos,
     ctx: EvalContext<T>,
-    reads: Set<unknown>,
+    reads: Reads,
   ): unknown {
     try {
       enforceArgTypes(name, fn, args, pos, ctx.source, this.toString, this.fromString, this.isT);
@@ -1634,17 +1754,19 @@ export class Engine<T> {
       // [LAW:dataflow-not-control-flow] The gate and the error path below
       // are the same for every call; `include` differs only in which body
       // runs, because its body is a render the evaluator owns.
+      // The call's own marks may change its text: what it returns is its
+      // own to compute.
       result = readCarrier(
         isInclude(fn)
           ? this.include(name, args[0] as string, args[1], pos, ctx, reads)
           : (fn.fn as (...a: unknown[]) => unknown)(...args),
-        reads,
+        reads.text,
       );
     } catch (thrown) {
       // A func whose failure depends on a marked value throws
       // `marked(error, …)`: the error may clear when the mark changes, and
       // the enclosing `read` reports it.
-      const e = readCarrier(thrown, reads);
+      const e = readCarrier(thrown, reads.text);
       // [LAW:single-enforcer] The dispatch site is the *one* place that
       // owns call-site context (pos, source). Funcs that validate nested
       // structure (e.g. list elements, alternating variadic positions)
@@ -1671,7 +1793,7 @@ export class Engine<T> {
     // evaluation — so the marks it stored are reported now, on the channel
     // that needs no cell.
     // A snapshot: the command's set keeps growing after this call.
-    if (fn.writes === true) ctx.decided(new Set([...reads, ...ctx.marks]));
+    if (fn.writes === true) ctx.decided(new Set([...allMarks(reads), ...ctx.marks]));
     return result;
   }
 
@@ -1680,7 +1802,7 @@ export class Engine<T> {
   // (`index`, `get`) reads it with its marks, so its value never reaches
   // output without them. Where a template operand reaches one directly
   // (`(box).c`) the likely mistake is named rather than printed.
-  private evalPrimary(node: Node, scope: Scope, ctx: EvalContext<T>, reads: Set<unknown>): unknown {
+  private evalPrimary(node: Node, scope: Scope, ctx: EvalContext<T>, reads: Reads): unknown {
     const value = this.evalOperand(node, scope, ctx, reads);
     if (value instanceof Marked) {
       throw new EvalError(
@@ -1693,7 +1815,10 @@ export class Engine<T> {
     return value;
   }
 
-  private evalOperand(node: Node, scope: Scope, ctx: EvalContext<T>, reads: Set<unknown>): unknown {
+  // A value read whole keeps its provenance's split; a field of it may
+  // expose what styled it (`(fg (pulse) "x").fg` prints the colour), so a
+  // field chain reads its receiver as text.
+  private evalOperand(node: Node, scope: Scope, ctx: EvalContext<T>, reads: Reads): unknown {
     switch (node.type) {
       case "Dot":
         return this.readDot(scope, reads);
@@ -1706,7 +1831,12 @@ export class Engine<T> {
       case "String":
         return node.value;
       case "Field":
-        return this.resolveFieldChain(this.readDot(scope, reads), node.idents, node.pos, ctx);
+        return this.resolveFieldChain(
+          this.readDot(scope, asText(reads)),
+          node.idents,
+          node.pos,
+          ctx,
+        );
       case "Variable":
         return this.resolveVariable(node.idents, scope, node.pos, ctx, reads);
       case "Identifier": {
@@ -1720,7 +1850,7 @@ export class Engine<T> {
       }
       case "Chain":
         return this.resolveFieldChain(
-          this.evalPrimary(node.node, scope, ctx, reads),
+          this.evalPrimary(node.node, scope, ctx, asText(reads)),
           node.fields,
           node.pos,
           ctx,
@@ -1764,20 +1894,22 @@ export class Engine<T> {
     scope: Scope,
     pos: Pos,
     ctx: EvalContext<T>,
-    reads: Set<unknown>,
+    reads: Reads,
   ): unknown {
     const head = idents[0] ?? "$";
     const binding = lookupVar(scope, head);
     if (binding === undefined) throw undefinedVariable(head, pos, ctx);
-    for (const mark of binding.marks) reads.add(mark);
     const tail = idents.slice(1);
-    return tail.length === 0
-      ? binding.value
-      : this.resolveFieldChain(binding.value, tail, pos, ctx);
+    if (tail.length === 0) {
+      addProvenance(reads, binding.provenance);
+      return binding.value;
+    }
+    addProvenance(asText(reads), binding.provenance);
+    return this.resolveFieldChain(binding.value, tail, pos, ctx);
   }
 
-  private readDot(scope: Scope, reads: Set<unknown>): unknown {
-    for (const mark of scope.dot.marks) reads.add(mark);
+  private readDot(scope: Scope, reads: Reads): unknown {
+    addProvenance(reads, scope.dot.provenance);
     return scope.dot.value;
   }
 
@@ -2005,15 +2137,33 @@ function acceptedArgCount(argTypes: readonly ArgType[], arity: Arity): ArgCount 
 // argTypes.length`; `"variadic"` and `"alternating"` always have a slot
 // to index, since `validateArgSpecs` rejects either kind with none.
 function makeSlotLookup(argTypes: readonly ArgType[], arity: Arity): (i: number) => ArgType {
-  const len = argTypes.length;
+  const slotOf = makeSlotIndex(argTypes.length, arity);
+  return (i) => argTypes[slotOf(i)] as ArgType;
+}
+
+// [LAW:single-enforcer] The one rule for which declared slot covers
+// argument `i`, read by the type gate and by `argRoles` alike, so an
+// argument's role and its type always come from the same slot.
+function makeSlotIndex(slots: number, arity: Arity): (i: number) => number {
   switch (arity.kind) {
     case "exact":
-      return (i) => argTypes[i] as ArgType;
+      return (i) => i;
     case "variadic":
-      return (i) => argTypes[Math.min(i, len - 1)] as ArgType;
+      return (i) => Math.min(i, slots - 1);
     case "alternating":
-      return (i) => argTypes[i % len] as ArgType;
+      return (i) => i % slots;
   }
+}
+
+// Which `ArgRole` argument `i` of a call to `fn` has. Arguments are
+// evaluated before the count check, so an `"exact"` call with surplus
+// arguments asks past the declared slots; those read as `"computed"`,
+// the side that never under-reports, and the gate then refuses the call.
+function makeRoleLookup(fn: TemplateFunc): (i: number) => ArgRole {
+  const roles = fn.argRoles;
+  if (roles === undefined) return () => "computed";
+  const slotOf = makeSlotIndex(fn.argTypes.length, fn.arity);
+  return (i) => roles[slotOf(i)] ?? "computed";
 }
 
 function matchesArgType(

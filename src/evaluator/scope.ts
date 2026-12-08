@@ -17,10 +17,10 @@
  * `block` invocation starts a fresh chain whose only variable is `$`.
  */
 
-import { type Marks, unionMarks } from "./marks.js";
+import { type Marks, type Provenance, withArm } from "./marks.js";
 
 /**
- * A bound value and the marks it depends on.
+ * A bound value and the marks it depends on, with how each reached it.
  *
  * [LAW:types-are-the-program] One record, so no binding can be made
  * without saying what it depends on: a variable or a dot that forgot
@@ -29,7 +29,7 @@ import { type Marks, unionMarks } from "./marks.js";
  */
 export interface Binding {
   readonly value: unknown;
-  readonly marks: Marks;
+  readonly provenance: Provenance;
 }
 
 export interface Scope {
@@ -84,9 +84,12 @@ export function assignVar(scope: Scope, name: string, binding: Binding): boolean
   return frame !== undefined;
 }
 
-/** Add `marks` to what `name`'s binding depends on, if any frame declared it. */
+/**
+ * Add a decision's `marks` to what `name`'s binding depends on, if any
+ * frame declared it. They chose the value, so they may change its text.
+ */
 export function markVar(scope: Scope, name: string, marks: Marks): void {
   const binding = lookupVar(scope, name);
   if (binding === undefined) return;
-  assignVar(scope, name, { value: binding.value, marks: unionMarks(binding.marks, marks) });
+  assignVar(scope, name, { value: binding.value, provenance: withArm(binding.provenance, marks) });
 }

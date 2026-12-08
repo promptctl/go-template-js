@@ -158,6 +158,34 @@ A mark follows the value into every scope it is bound into: a variable, the dot 
 
 The engine sees only what flows through arguments and returns, so a store the func does not declare is reported late. Code in your data that runs on a read must not write state the output later reads: getters, Proxy traps, `toJSON` and `toString`. As in Go, a read is a read. Among the builtins, only `call` runs data code as a call; a registered func that does so declares `writes`, as above. An action or control pipe that throws, whether in its pipe, in `fromString`, or in `emitted`, reports what it had read through `decided` before the error propagates, because the error may clear when a mark changes. `marked(...)` must be the func's return value itself. One nested inside a returned object or list is not read where it is returned: there it is opaque, an object with no fields that prints and compares the same at every frame, so the output never varies with it. A func that later returns it on its own, as `index` or `get` does, reads it with its marks, so its value never reaches the output without them. A template operand that is one (`(box).c`) raises an error naming the likely mistake. To build on a marking func from JS, `unmarked(result)` gives back `{ value, marks }` to compute with. Re-mark what you derive from it with `marked(f(value), ...marks)`; a result that drops them reports late. A func whose failure depends on a value that changes throws `marked(error, ...tokens)`, and the throw reports those tokens through `decided`. With neither hook configured, output is unchanged, and so are `referencedCalls()` and the other static facts.
 
+#### Marks that cannot change the text: `argRoles` and `styleOnly`
+
+A host that lays out text can treat a change of colour more cheaply than a change of text: a colour change repaints cells where they are, while a text change can move every row after it. `marks` alone cannot say which kind a mark is, since `{{ fg (pulse) "x" }}` and `{{ eq (pulse) "red" }}` both depend on `pulse`. So a registration may declare, per `argTypes` slot, how its argument reaches the result's text, and `emitted` receives a third parameter:
+
+```ts
+const fg = {
+  fn: (color: string, child: Frag): Frag => ({ ...child, color }),
+  argTypes: ["string", "T"],
+  arity: { kind: "exact" },
+  // The color never changes the text; the child's text is the result's text.
+  argRoles: ["style", "content"],
+} satisfies TemplateFunc;
+
+createEngine<Frag>({
+  // ...
+  funcs: { pulse, fg },
+  emitted: (frag, marks, styleOnly) => {
+    // styleOnly ⊆ marks: these changed only how frag looks, never its text.
+    for (const m of marks) (styleOnly.has(m) ? host.repaintAt : host.relayoutAt)(m);
+    return frag;
+  },
+});
+```
+
+The roles are `"computed"` (the default: the result's text may be computed from the argument), `"style"` (the result's text never depends on it: a colour, an attribute, a link's URL) and `"content"` (the result's text is the argument's text, unchanged: the text `fg` or `bold` styles). An argument takes its slot's role exactly as it takes its slot's type, so a `"variadic"` func's repeating slot and an `"alternating"` func's cycle declare a role once for every argument they cover. `argRoles` must have one entry per `argTypes` slot, and `include` declares none; `createEngine` refuses either mistake.
+
+A mark lands in `styleOnly` only if every path it took to the emitted value keeps the text: it entered through a `"style"` argument, and from there the value went on whole, through `"content"` arguments, a variable or dot read whole, a parenthesized pipe, or the dot a `template` or `block` pushes. So `{{ fg (pulse) "x" }}`, `{{ bold (fg (pulse) "x") }}`, `{{ "x" | fg (pulse) }}` and `{{ $s := fg (pulse) "x" }}{{ $s }}` report `pulse` in `styleOnly`. Any other path may change the text, and reports the mark outside it: a `"computed"` argument of any func (`eq`, `printf`, `len`, `default`), a field of the value (`(fg (pulse) "x").color` prints the colour), an `if`/`with`/`range` decision and everything inside its arms, and a variable bound from the mark itself (`{{ $c := pulse }}{{ $c }}`). A mark that reaches the value both ways is a text mark. `marks` is the same set whatever is declared, and `decided` always receives every mark, so a hook that ignores `styleOnly` misses nothing; with no `argRoles` registered, `styleOnly` is always empty. As with `writes`, the declaration is the func's promise: a `"style"` argument the result's text does depend on reports a text change as a style change.
+
 ## `ArgType` reference
 
 Every entry in `argTypes` is one of:

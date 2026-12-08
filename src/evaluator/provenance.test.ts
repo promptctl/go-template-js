@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { marked, unmarked } from "../index.js";
+import { include, marked, unmarked } from "../index.js";
 import { sprigConversions } from "../sprig/conversions/index.js";
 import { sprigDefaults } from "../sprig/defaults/index.js";
 import { sprigDicts } from "../sprig/dicts/index.js";
@@ -434,5 +434,233 @@ describe("provenance changes nothing it does not report", () => {
       },
     });
     expect(e.parse("{{ twice }}").evaluate({})).toEqual(["v:a,b"]);
+  });
+});
+
+// rich-js's styling funcs: the colour styles the result and the child is
+// its content, so a mark on the colour cannot change the emitted text.
+interface Styled extends Frag {
+  readonly bold?: boolean;
+  readonly styleOnly?: readonly unknown[];
+}
+const textOf = (child: unknown): string =>
+  typeof child === "string" ? child : (child as Frag).text;
+
+function styling(): FuncMap {
+  return {
+    fg: {
+      fn: (colour: string, child: unknown): Styled => ({ text: textOf(child), fg: colour }),
+      argTypes: ["string", "value"],
+      arity: { kind: "exact" },
+      argRoles: ["style", "content"],
+    },
+    bold: {
+      fn: (child: unknown): Styled => ({ text: textOf(child), bold: true }),
+      argTypes: ["value"],
+      arity: { kind: "exact" },
+      argRoles: ["content"],
+    },
+    // child, then any number of colours: the repeating slot is "style".
+    tint: {
+      fn: (child: unknown, ...colours: string[]): Styled => ({
+        text: textOf(child),
+        fg: colours.join(" "),
+      }),
+      argTypes: ["value", "string"],
+      arity: { kind: "variadic" },
+      argRoles: ["content", "style"],
+    },
+    // A black run is the bare text, whose fields live on its prototype: the
+    // same text with no own keys, so a range over it runs no iteration.
+    faint: {
+      fn: (colour: string, child: unknown): Styled =>
+        colour === "#000000"
+          ? (Object.create({ text: textOf(child) }) as Styled)
+          : { text: textOf(child), fg: colour },
+      argTypes: ["string", "value"],
+      arity: { kind: "exact" },
+      argRoles: ["style", "content"],
+    },
+    // colour, text, colour, text …: the cycle alternates "style", "content".
+    runs: {
+      fn: (...pairs: unknown[]): Styled => ({
+        text: pairs
+          .filter((_, i) => i % 2 === 1)
+          .map(textOf)
+          .join(""),
+      }),
+      argTypes: ["string", "value"],
+      arity: { kind: "alternating", minimum: 2 },
+      argRoles: ["style", "content"],
+    },
+  };
+}
+
+function runStyled(src: string, scope: unknown = {}) {
+  const decided: unknown[][] = [];
+  const out = createEngine<Styled>({
+    fromString: (s) => ({ text: s }),
+    toString: (f) => f.text,
+    isT: (v): v is Styled => typeof v === "object" && v !== null && "text" in v,
+    concat: (parts) => ({ text: parts.map((p) => p.text).join("") }),
+    funcs: {
+      ...sprigMath(),
+      ...sprigConversions(),
+      ...sprigDefaults(),
+      ...sprigDicts(),
+      ...sprigLists(),
+      ...animated(true),
+      ...styling(),
+      include,
+    },
+    emitted: (value, marks, styleOnly) => ({
+      ...value,
+      marks: [...marks],
+      styleOnly: [...styleOnly],
+    }),
+    decided: (marks) => {
+      decided.push([...marks]);
+    },
+  })
+    .parse(src)
+    .evaluate(scope);
+  return { out, decided };
+}
+
+// The emission's marks split into those that may change its text and those that cannot.
+function sides(f: Styled | undefined) {
+  const style = new Set(f?.styleOnly);
+  return {
+    text: new Set((f?.marks ?? []).filter((m) => !style.has(m))),
+    style,
+  };
+}
+
+describe("provenance: a mark that reaches an emission only through a style argument cannot change its text", () => {
+  it.each([
+    `{{ fg (${STEP}) "x" }}`,
+    `{{ "x" | fg (${STEP}) }}`,
+    `{{ bold (fg (${STEP}) "x") }}`,
+    `{{ fg (${STEP}) "x" | bold }}`,
+    `{{ $c := ${STEP} }}{{ fg $c "x" }}`,
+    // The colour's own text changes with the mark; the result's does not.
+    `{{ fg (printf "%s" (${STEP})) "x" }}`,
+    // A variable holding the styled value is the value itself.
+    `{{ $s := fg (${STEP}) "x" }}{{ $s }}`,
+    `{{ define "t" }}{{ . }}{{ end }}{{ template "t" (fg (${STEP}) "x") }}`,
+    `{{ define "t" }}{{ fg (${STEP}) "x" }}{{ end }}{{ include "t" . }}`,
+    `{{ tint "x" "#fff" (${STEP}) }}`,
+    `{{ runs "#fff" "a" (${STEP}) "b" }}`,
+  ])("%s", (src) => {
+    const { out } = runStyled(src);
+    expect(out.at(-1)?.text).toMatch(/^(x|ab)$/);
+    expect(sides(out.at(-1))).toEqual({ text: new Set(), style: new Set([STEPPED]) });
+  });
+
+  it("each mark keeps its own side when both reach one emission", () => {
+    const { out } = runStyled(`{{ runs (${STEP}) "a" "#fff" (printf "%.1f" (loop 2 0)) }}`);
+    expect(sides(out[0])).toEqual({ text: new Set([LOOP]), style: new Set([STEPPED]) });
+  });
+
+  it("nested style arguments are all style", () => {
+    const { out } = runStyled(`{{ fg (${STEP}) (fg (printf "%v" (loop 2 0)) "x") }}`);
+    expect(sides(out[0])).toEqual({ text: new Set(), style: new Set([STEPPED, LOOP]) });
+  });
+
+  it("a decision still reports every mark its pipe read", () => {
+    const { decided } = runStyled(`{{ if fg (${STEP}) "x" }}y{{ end }}`);
+    expect(decided).toEqual([[STEPPED]]);
+  });
+
+  it("a write reports a styled value's marks", () => {
+    const { decided } = runStyled(`{{ $d := dict }}{{ $_ := set $d "k" (fg (${STEP}) "x") }}`);
+    expect(decided).toEqual([[STEPPED]]);
+  });
+});
+
+describe("provenance: a mark that may change the text is reported as reaching it", () => {
+  it.each([
+    `{{ eq (${STEP}) "#ff0000" }}`,
+    `{{ printf "%s" (${STEP}) }}`,
+    `{{ $c := ${STEP} }}{{ $c }}`,
+    `{{ if eq (${STEP}) "#ff0000" }}{{ fg "#fff" "x" }}{{ end }}`,
+    `{{ if fg (${STEP}) "x" }}y{{ end }}`,
+    `{{ with fg (${STEP}) "x" }}{{ . }}{{ end }}`,
+    `{{ len (fg (${STEP}) "x") }}`,
+    `{{ printf "%v" (fg (${STEP}) "x") }}`,
+    `{{ default "y" (fg (${STEP}) "x") }}`,
+    // A field of the styled value can be what styled it.
+    `{{ (fg (${STEP}) "x").fg }}`,
+    `{{ $s := fg (${STEP}) "x" }}{{ $s.fg }}`,
+    `{{ define "t" }}{{ .fg }}{{ end }}{{ template "t" (fg (${STEP}) "x") }}`,
+    // One path that may change the text is enough.
+    `{{ fg (${STEP}) (${STEP}) }}`,
+    // A variable declared inside a style argument is the colour itself.
+    `{{ fg ($c := ${STEP}) "x" }}{{ $c }}`,
+    // Whether $x ends as the whole value or its last field hangs on the value's shape.
+    `{{ $x := "" }}{{ range $x = fg (${STEP}) "" }}{{ end }}{{ $x }}`,
+    // Here the range runs no iteration, so $x is the whole value; at a red
+    // step it would be the colour.
+    `{{ $x := "" }}{{ range $x = faint (stepped 0.1 "#ff0000" 1 "#0000ff") "x" }}{{ end }}{{ $x }}`,
+    `{{ ${STEP} | . }}`,
+  ])("%s", (src) => {
+    const { out } = runStyled(src, {});
+    expect(sides(out.at(-1))).toEqual({ text: new Set([STEPPED]), style: new Set() });
+  });
+});
+
+describe("provenance: registrations that declare no roles report as before", () => {
+  // The existing cases above pin `marks` for funcs with no roles; this pins
+  // that the new side stays empty for them, the styling shape included.
+  it.each([
+    `{{ fg (${STEP}) "x" }}`,
+    `{{ $c := ${STEP} }}{{ $c }}`,
+    `{{ define "t" }}{{ fg . "x" }}{{ end }}{{ include "t" (${STEP}) }}`,
+    `{{ if gt (loop 2 0) 0.0 }}{{ fg "#fff" "x" }}{{ end }}`,
+  ])("every mark is on the text side: %s", (src) => {
+    const seen: { marks: unknown[]; styleOnly: unknown[] }[] = [];
+    createEngine<Frag>({
+      fromString: (s) => ({ text: s }),
+      toString: (f) => f.text,
+      isT: (v): v is Frag => typeof v === "object" && v !== null && "text" in v,
+      concat: (parts) => ({ text: parts.map((p) => p.text).join("") }),
+      funcs: { ...sprigMath(), ...animated(true), include },
+      emitted: (value, marks, styleOnly) => {
+        seen.push({ marks: [...marks], styleOnly: [...styleOnly] });
+        return value;
+      },
+    })
+      .parse(src)
+      .evaluate({});
+    expect(seen.at(-1)?.marks.length).toBe(1);
+    expect(seen.every((s) => s.styleOnly.length === 0)).toBe(true);
+  });
+});
+
+describe("argRoles is checked when the engine is built", () => {
+  const build = (fn: Partial<FuncMap[string]>) => () =>
+    createEngine<string>({
+      fromString: (s) => s,
+      funcs: {
+        f: { fn: () => "", argTypes: ["string", "value"], arity: { kind: "exact" }, ...fn },
+      },
+    });
+
+  it("one role per slot", () => {
+    expect(build({ argRoles: ["style"] })).toThrow(
+      "EngineConfig.funcs.f: argRoles has 1 entries for 2 argTypes; declare one role per slot",
+    );
+  });
+
+  it("only the declared roles", () => {
+    expect(build({ argRoles: ["style", "colour" as never] })).toThrow(
+      /argRoles\[1\] is "colour", which is not an ArgRole/,
+    );
+  });
+
+  it("include takes none: its name argument chooses the text", () => {
+    expect(build({ ...include, argRoles: ["style", "computed"] })).toThrow(
+      /include declares no argRoles/,
+    );
   });
 });
