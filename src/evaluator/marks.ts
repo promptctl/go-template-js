@@ -153,13 +153,30 @@ export function allMarks(p: Provenance): Marks {
   return unionMarks(p.text, p.style);
 }
 
+/** Marks that may change the text, and no others: what a decision's marks are to what it chose. */
+export function textOnly(marks: Marks): Provenance {
+  return { text: marks, style: NO_MARKS };
+}
+
+/**
+ * Every mark in `p` and `arm`, as a set of its own: for a report or a
+ * binding taken while `p` is still collecting.
+ */
+export function snapshotMarks(p: Provenance, arm: Marks): Set<unknown> {
+  return new Set([...p.text, ...p.style, ...arm]);
+}
+
 /** `p` inside arms whose decisions read `arm`: those marks chose the value, so they are text. */
 export function withArm(p: Provenance, arm: Marks): Provenance {
   return { text: unionMarks(p.text, arm), style: p.style };
 }
 
-/** The marks in `p` that cannot have changed its text: `style \ text`. */
-export function styleOnly(p: Provenance): Marks {
+/**
+ * The marks in `p` that cannot have changed its text: `style \ text`.
+ * Emissions with no style mark, which is every emission of an engine
+ * whose funcs declare no roles, share one empty set.
+ */
+export function styleOnlyOf(p: Provenance): Marks {
   if (p.style.size === 0) return NO_MARKS;
   return new Set([...p.style].filter((mark) => !p.text.has(mark)));
 }

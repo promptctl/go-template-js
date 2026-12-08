@@ -23,6 +23,7 @@ import {
   DEFAULT_IS_T,
   enforceArgTypes,
   type FuncMap,
+  slotType,
 } from "../../src/evaluator/evaluator.js";
 import {
   sprigConversions,
@@ -89,7 +90,7 @@ describe("conformance — no-silent-flatten universal property", () => {
   const funcs = allRegisteredFuncs();
   const cases: Array<{ funcName: string; slot: number; declared: ArgType }> = [];
   for (const [funcName, fn] of Object.entries(funcs)) {
-    fn.argTypes.forEach((declared, slot) => {
+    fn.argTypes.map(slotType).forEach((declared, slot) => {
       // Permissive-by-intent slots accept TaggedFragments by design and
       // are out of scope for the no-silent-flatten property:
       //  - "T":          accepts typed fragments by definition
@@ -168,7 +169,7 @@ describe("conformance — no-silent-flatten universal property", () => {
     it(`${funcName} rejects TaggedFragment in slot ${slot + 1} (declared ${declared})`, () => {
       const fn = funcs[funcName];
       if (!fn) throw new Error(`func ${funcName} disappeared from registry`);
-      const values = fn.argTypes.map((t, i) => (i === slot ? TAGGED : fillerFor(t)));
+      const values = fn.argTypes.map((t, i) => (i === slot ? TAGGED : fillerFor(slotType(t))));
       let caught: unknown;
       try {
         // One value per declared slot, so the count the gate derives

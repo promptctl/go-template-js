@@ -70,7 +70,9 @@ import {
   type Provenance,
   type Reads,
   readCarrier,
-  styleOnly,
+  snapshotMarks,
+  styleOnlyOf,
+  textOnly,
   unionMarks,
   withArm,
 } from "./marks.js";
@@ -224,7 +226,7 @@ const ARG_TYPES = [
  * - "serializable" — anything JSON-encodable. Runtime-validated:
  *   functions, symbols, and circular refs fail the gate.
  *
- * [LAW:make-it-impossible] `"any"` is intentionally absent from this
+ * [LAW:types-are-the-program] `"any"` is intentionally absent from this
  * union. Every slot must engage with the type system. If a slot is
  * genuinely heterogeneous, use the kind that documents the reason
  * (`"truthy"`, `"reflective"`, `"serializable"`, `"value"`,
@@ -330,8 +332,14 @@ export interface TemplateFunc {
    * The pipe-fed last argument is appended to the positional list
    * before validation, so it is checked against the slot its final
    * position selects.
+   *
+   * A slot may also say how its argument reaches the result's text —
+   * `{ type: "string", role: "style" }` — and an argument takes its
+   * slot's role exactly as it takes its slot's type. A bare `ArgType`
+   * is a slot whose argument the result's text may be computed from,
+   * which is true of nearly every func. See `ArgRole`.
    */
-  readonly argTypes: readonly ArgType[];
+  readonly argTypes: readonly ArgSlot[];
   readonly returnType?: ArgType;
   /**
    * Argument count. Required — a func whose arity is undeclared is a
@@ -359,28 +367,14 @@ export interface TemplateFunc {
    * without declaring it reports late.
    */
   readonly writes?: true;
-  /**
-   * How each argument reaches the result's text, one entry per `argTypes`
-   * slot; an argument takes its slot's role exactly as it takes its
-   * slot's type. Omitted: every slot is `"computed"`, which is true of
-   * nearly every func. See `ArgRole`.
-   *
-   * [LAW:types-are-the-program] Whether a mark can change what is printed
-   * is a fact about the func, so it is declared rather than guessed: the
-   * engine follows marks through calls but cannot see inside a body. A
-   * body whose result text does depend on an argument it declares
-   * `"style"`, or changes the text of a `"content"` one, reports a mark
-   * that changes the text as one that does not.
-   */
-  readonly argRoles?: readonly ArgRole[];
 }
 
 /**
  * How an argument reaches its func's result text, which decides on which
- * side of `EngineConfig.emitted` a mark on the argument is reported.
+ * side of `EngineConfig.emitted` a mark on the argument is reported. A
+ * slot with no role is one the result's text may be computed from (`eq`,
+ * `printf`, `len`): its marks may change the text.
  *
- * - `"computed"` — the result's text may be computed from it (`eq`,
- *   `printf`, `len`, `upper`). Its marks may change the text.
  * - `"style"` — the result's text never depends on it: it changes only
  *   how the text looks, as the colour of `fg` or the URL of `link` does.
  *   Its marks, however they reached the argument, reach the result as
@@ -389,10 +383,32 @@ export interface TemplateFunc {
  *   the text that `fg` or `bold` styles. Its marks keep the side they
  *   arrived on, so `bold (fg (pulse) "x")` still reports `pulse` as
  *   unable to change the text.
+ *
+ * [LAW:types-are-the-program] Whether a mark can change what is printed
+ * is a fact about the func, so it is declared rather than guessed: the
+ * engine follows marks through calls but cannot see inside a body. A body
+ * whose text does depend on a `"style"` argument, or changes the text of
+ * a `"content"` one, reports a mark that changes the text as one that
+ * does not.
  */
 export type ArgRole = (typeof ARG_ROLES)[number];
 
-const ARG_ROLES = ["computed", "style", "content"] as const;
+const ARG_ROLES = ["style", "content"] as const;
+
+/** One declared parameter: its type, and its role when it has one. */
+export type ArgSlot = ArgType | { readonly type: ArgType; readonly role: ArgRole };
+
+// The role of a slot declared with none.
+type SlotRole = ArgRole | "computed";
+
+/** The type a slot declares, with or without a role. */
+export function slotType(slot: ArgSlot): ArgType {
+  return typeof slot === "string" ? slot : slot.type;
+}
+
+function slotRole(slot: ArgSlot): SlotRole {
+  return typeof slot === "string" ? "computed" : slot.role;
+}
 
 export type FuncMap = Record<string, TemplateFunc>;
 
@@ -551,42 +567,39 @@ function readsSlotsFromArgTypes(arity: Arity): boolean {
 // than a live path a consumer can reach.
 function validateArgSpecs(funcs: FuncMap): FuncMap {
   const legal: ReadonlySet<string> = new Set(ARG_TYPES);
+  const roles: ReadonlySet<string> = new Set(ARG_ROLES);
   for (const [name, fn] of Object.entries(funcs)) {
-    fn.argTypes.forEach((declared, slot) => {
-      if (!legal.has(declared)) {
+    // An index loop, so a hole in a sparse array is refused too.
+    for (let slot = 0; slot < fn.argTypes.length; slot++) {
+      const declared = fn.argTypes[slot] as ArgSlot | undefined;
+      const type = declared === undefined ? undefined : slotType(declared);
+      if (type === undefined || !legal.has(type)) {
         throw new Error(
-          `EngineConfig.funcs.${name}: argTypes[${slot}] is ${JSON.stringify(declared)}, ` +
+          `EngineConfig.funcs.${name}: argTypes[${slot}] is ${JSON.stringify(type)}, ` +
             `which is not an ArgType; declare one of ${ARG_TYPES.join(", ")}`,
         );
       }
-    });
+      const role = slotRole(declared as ArgSlot);
+      if (role !== "computed" && !roles.has(role)) {
+        throw new Error(
+          `EngineConfig.funcs.${name}: argTypes[${slot}].role is ${JSON.stringify(role)}, ` +
+            `which is not an ArgRole; declare one of ${ARG_ROLES.join(", ")}`,
+        );
+      }
+      // `include`'s first argument picks the define and its result is a
+      // render the engine owns, so no role but the default is true of it.
+      if (role !== "computed" && isInclude(fn)) {
+        throw new Error(
+          `EngineConfig.funcs.${name}: include declares no argument roles; its name ` +
+            `argument chooses which text it renders`,
+        );
+      }
+    }
     if (readsSlotsFromArgTypes(fn.arity) && fn.argTypes.length === 0) {
       throw new Error(
         `EngineConfig.funcs.${name}: arity ${JSON.stringify(fn.arity.kind)} needs at ` +
           `least one declared argType (it reads its repeating slot from the end of ` +
           `argTypes); declare the slots the Go signature has, or use { kind: "exact" }`,
-      );
-    }
-    if (fn.argRoles !== undefined && fn.argRoles.length !== fn.argTypes.length) {
-      throw new Error(
-        `EngineConfig.funcs.${name}: argRoles has ${fn.argRoles.length} entries for ` +
-          `${fn.argTypes.length} argTypes; declare one role per slot`,
-      );
-    }
-    fn.argRoles?.forEach((role, slot) => {
-      if (!(ARG_ROLES as readonly string[]).includes(role)) {
-        throw new Error(
-          `EngineConfig.funcs.${name}: argRoles[${slot}] is ${JSON.stringify(role)}, ` +
-            `which is not an ArgRole; declare one of ${ARG_ROLES.join(", ")}`,
-        );
-      }
-    });
-    // `include`'s first argument picks the define and its result is a
-    // render the engine owns, so no role but the default is true of it.
-    if (fn.argRoles !== undefined && isInclude(fn)) {
-      throw new Error(
-        `EngineConfig.funcs.${name}: include declares no argRoles; its name argument ` +
-          `chooses which text it renders`,
       );
     }
     if (
@@ -716,7 +729,7 @@ interface EngineConfigFields<T> extends Partial<OutputComposition<T>> {
    * none of them can have changed the emitted text, only how it looks.
    * Every other mark in `marks` may have changed the text. `marks` is the
    * same set whatever funcs declare, so a hook that reads only `marks`
-   * misses nothing; with no `argRoles` registered, `styleOnly` is empty.
+   * misses nothing; with no roles declared, `styleOnly` is empty.
    */
   readonly emitted?: (value: T, marks: ReadonlySet<unknown>, styleOnly: ReadonlySet<unknown>) => T;
   /**
@@ -780,15 +793,9 @@ const CONTINUE_SIGNAL = Object.freeze({ kind: "continue" as const });
 // `undefined`) flows through unchanged.
 type Piped =
   | { readonly kind: "none" }
-  | { readonly kind: "value"; readonly value: unknown; readonly piped: Provenance };
+  | { readonly kind: "value"; readonly value: unknown; readonly provenance: Provenance };
 
 const NO_PIPE: Piped = { kind: "none" };
-
-// What a value bound by a construct depends on: only the decisions that
-// chose it, and those may change its text.
-function armOnly(arm: { readonly marks: Marks }): Provenance {
-  return { text: arm.marks, style: NO_MARKS };
-}
 
 // The one wording for a by-name render whose name nothing defines, whether
 // a template or the host asked.
@@ -1083,7 +1090,10 @@ export class Engine<T> {
   private readonly isT: IsT;
   private readonly concat: (parts: readonly T[]) => T;
   private readonly truthy: (value: unknown) => boolean;
-  private readonly funcs: FuncMap;
+  // [LAW:parse-dont-validate] Built once from the checked registrations;
+  // a Map, so a name that is not registered — `constructor` included — is
+  // absent rather than an `Object.prototype` member.
+  private readonly funcs: ReadonlyMap<string, Callee>;
   // [LAW:single-enforcer] One field, consulted only at `resolveFieldChain`.
   // [LAW:one-source-of-truth] Default is `"default"` so the engine
   // matches Go's `text/template` default ("missingkey=default" /
@@ -1153,14 +1163,18 @@ export class Engine<T> {
     // here, on the merged map — after overrides, so a consumer cannot
     // shadow a built-in with a malformed declaration. The gate then
     // derives counts from these declarations without re-checking them.
-    this.funcs = validateArgSpecs(
-      bindTruth(
-        {
-          ...defaultBuiltins(this.toString, this.isT, this.truthy),
-          ...(config.funcs ?? {}),
-        },
-        this.truthy,
-      ),
+    this.funcs = new Map(
+      Object.entries(
+        validateArgSpecs(
+          bindTruth(
+            {
+              ...defaultBuiltins(this.toString, this.isT, this.truthy),
+              ...(config.funcs ?? {}),
+            },
+            this.truthy,
+          ),
+        ),
+      ).map(([name, fn]) => [name, toCallee(fn)]),
     );
   }
 
@@ -1229,7 +1243,7 @@ export class Engine<T> {
     const root = rootScope({ value: scope, provenance: NO_PROVENANCE });
     const ctx: EvalContext<T> = {
       emit: (value, provenance) =>
-        out.push(this.emitted(value, allMarks(provenance), styleOnly(provenance))),
+        out.push(this.emitted(value, allMarks(provenance), styleOnlyOf(provenance))),
       decided: this.decided,
       defines: parsed.defines,
       source: parsed.source,
@@ -1253,7 +1267,7 @@ export class Engine<T> {
   private evalNode(node: Node, scope: Scope, ctx: EvalContext<T>): void {
     switch (node.type) {
       case "Text":
-        ctx.emit(this.fromString(node.text), { text: ctx.marks, style: NO_MARKS });
+        ctx.emit(this.fromString(node.text), textOnly(ctx.marks));
         return;
       case "Comment":
         return;
@@ -1344,7 +1358,7 @@ export class Engine<T> {
     const { value, reads } = this.read(ctx, (r) => this.evalPipe(node.pipe, frame, ctx, r));
     const arm = this.decide(reads, ctx, frame, node);
     if (this.truthy(value)) {
-      this.evalList(node.list, pushScope(frame, { value, provenance: armOnly(arm) }), arm);
+      this.evalList(node.list, pushScope(frame, { value, provenance: textOnly(arm.marks) }), arm);
     } else if (node.elseList) {
       this.evalList(node.elseList, frame, arm);
     }
@@ -1365,7 +1379,7 @@ export class Engine<T> {
     // Whether a decl ends as the whole ranged value or as its last key or
     // element hangs on the enumeration, which reads the value's shape — a
     // T's style keys included — so the decision's marks mark it too.
-    for (const decl of decls) markVar(rangeScope, decl.idents[0] ?? "$", arm.marks);
+    for (const decl of decls) markVar(rangeScope, decl.idents[0], arm.marks);
 
     const entries = enumerateForRange(value);
     // [LAW:single-enforcer] Two catch boundaries, exactly mirroring
@@ -1396,10 +1410,13 @@ export class Engine<T> {
         // depends on what the range pipe read.
         // The last decl takes the element; a first of two takes the key.
         decls.forEach((decl, i) => {
-          const binding = { value: i === decls.length - 1 ? item : key, provenance: armOnly(arm) };
+          const binding = {
+            value: i === decls.length - 1 ? item : key,
+            provenance: textOnly(arm.marks),
+          };
           this.bind(rangeScope, decl, isAssign, binding, ctx);
         });
-        const child = pushScope(rangeScope, { value: item, provenance: armOnly(arm) });
+        const child = pushScope(rangeScope, { value: item, provenance: textOnly(arm.marks) });
         try {
           this.evalList(node.list, child, arm);
         } catch (e) {
@@ -1493,10 +1510,7 @@ export class Engine<T> {
     // The dot depends on everything the call has read so far, its data
     // argument included: a mark is reported early, never late. A snapshot:
     // `reads` keeps growing as the body emits.
-    const dot = {
-      value: data,
-      provenance: { text: new Set([...allMarks(reads), ...ctx.marks]), style: NO_MARKS },
-    };
+    const dot = { value: data, provenance: textOnly(snapshotMarks(reads, ctx.marks)) };
     try {
       this.renderDefine(name, entry, dot, pos, { ...ctx, emit, decided });
     } catch (e) {
@@ -1552,7 +1566,7 @@ export class Engine<T> {
     if (cached !== undefined) return cached;
     const names = new Set<string>();
     const collect = (n: Node): void => {
-      if (n.type === "Pipe" && n.isAssign) for (const d of n.decls) names.add(d.idents[0] ?? "$");
+      if (n.type === "Pipe" && n.isAssign) for (const d of n.decls) names.add(d.idents[0]);
     };
     for (const list of [arms.list, arms.elseList]) if (list) walk(list, collect);
     const found = [...names];
@@ -1569,8 +1583,8 @@ export class Engine<T> {
     return { value, provenance: withArm(reads, ctx.marks) };
   }
 
-  // [LAW:single-enforcer] Every set of reads starts here, and so does the
-  // one guarantee for a pipe that throws: the error the host shows
+  // [LAW:single-enforcer] Every action and control pipe's reads start
+  // here, and so does the one guarantee for a pipe that throws: the error the host shows
   // instead of output may clear when a mark it read changes, and with no
   // output there is no cell to say so on, so its reads go to `decided`.
   private read(
@@ -1599,28 +1613,21 @@ export class Engine<T> {
     if (pipe.cmds.length === 0) {
       throw new EvalError("empty pipeline", pipe.pos, { source: ctx.source });
     }
-    // Each command collects into its own `Reads`, which the next command
-    // takes in with the piped value, through that argument's role; the
+    // Each command collects into its own `Reads`, and takes in the one
+    // before it with the piped value, through that argument's role; the
     // last one is what the pipe's value depends on.
-    let piped: Provenance = NO_PROVENANCE;
     let inputs = newReads();
     let value: unknown;
+    // The merge runs on every path, so a pipe that throws still hands
+    // `read` what it had consumed when it failed.
     try {
       value = this.evalCommand(pipe.cmds[0] as CommandNode, scope, ctx, NO_PIPE, inputs);
       for (let i = 1; i < pipe.cmds.length; i++) {
-        const next = pipe.cmds[i] as CommandNode;
-        piped = inputs;
+        const piped = { kind: "value", value, provenance: inputs } as const;
         inputs = newReads();
-        value = this.evalCommand(next, scope, ctx, { kind: "value", value, piped }, inputs);
+        value = this.evalCommand(pipe.cmds[i] as CommandNode, scope, ctx, piped, inputs);
       }
-    } catch (e) {
-      // The failing command may not have taken in the piped value yet, and
-      // a throw reports only the union, so the piped marks join as text.
-      addProvenance(asText(reads), piped);
-      throw e;
     } finally {
-      // On every path, so a pipe that throws still hands `read` what it
-      // had consumed when it failed.
       addProvenance(reads, inputs);
     }
 
@@ -1645,7 +1652,7 @@ export class Engine<T> {
     binding: Binding,
     ctx: EvalContext<T>,
   ): void {
-    const name = decl.idents[0] ?? "$";
+    const name = decl.idents[0];
     if (!isAssign) {
       declareVar(scope, name, binding);
     } else if (!assignVar(scope, name, binding)) {
@@ -1664,46 +1671,66 @@ export class Engine<T> {
       throw new EvalError("empty command", cmd.pos, { source: ctx.source });
     }
     const head = cmd.args[0] as Node;
-
-    if (head.type !== "Identifier") {
-      if (cmd.args.length > 1) {
-        throw new EvalError(
-          `cannot apply arguments to a ${head.type} primary; only functions take arguments`,
-          cmd.pos,
-          { source: ctx.source },
-        );
-      }
-      // A piped value a primary does not take is still consumed by the pipe.
-      if (piped.kind === "value") addProvenance(asText(reads), piped.piped);
-      return this.evalPrimary(head, scope, ctx, reads);
+    const callee = head.type === "Identifier" ? this.funcs.get(head.ident) : undefined;
+    if (head.type === "Identifier" && callee !== undefined) {
+      return this.call(head.ident, callee, cmd.args.slice(1), piped, cmd.pos, scope, ctx, reads);
     }
+    // Not a call. A piped value it does not take was still consumed by the
+    // pipe; reported as text, the side that never under-reports.
+    if (piped.kind === "value") addProvenance(asText(reads), piped.provenance);
+    if (head.type === "Identifier") throw this.funcNotFound(head.ident, head.pos, ctx);
+    if (cmd.args.length > 1) {
+      throw new EvalError(
+        `cannot apply arguments to a ${head.type} primary; only functions take arguments`,
+        cmd.pos,
+        { source: ctx.source },
+      );
+    }
+    return this.evalPrimary(head, scope, ctx, reads);
+  }
 
-    const fn = this.funcs[head.ident];
-    if (!fn)
-      throw new FuncNotFoundError(head.ident, head.pos, {
-        source: ctx.source,
-        available: Object.keys(this.funcs),
-      });
+  private funcNotFound(name: string, pos: Pos, ctx: EvalContext<T>): FuncNotFoundError {
+    return new FuncNotFoundError(name, pos, {
+      source: ctx.source,
+      available: [...this.funcs.keys()],
+    });
+  }
 
-    const argNodes = cmd.args.slice(1);
-
-    // [LAW:dataflow-not-control-flow] One dispatch path. Lazy funcs
-    // receive thunks (so they can short-circuit), eager funcs receive
-    // values — that's the only difference, and it's encoded in the
-    // shape of `args`, not in whether `enforceArgTypes` runs. Lazy
-    // funcs declare permissive slots (e.g. `"truthy"`) so the
-    // validation is a no-op against thunks.
-    const lazy = isLazy(fn);
+  // A call of a registered func: a command head with its arguments and
+  // piped value, or a bare identifier operand with neither.
+  private call(
+    name: string,
+    callee: Callee,
+    argNodes: readonly Node[],
+    piped: Piped,
+    pos: Pos,
+    scope: Scope,
+    ctx: EvalContext<T>,
+    reads: Reads,
+  ): unknown {
+    const { fn } = callee;
     // [LAW:dataflow-not-control-flow] Every argument reads through the
-    // view its role selects; an undeclared role is `"computed"`, whose
-    // view is today's single set.
-    const views: Record<ArgRole, Reads> = {
+    // view its slot's role selects; `"computed"`'s view is today's single
+    // set. The piped value is taken in first, so a call refused below has
+    // still consumed it.
+    const views: Record<SlotRole, Reads> = {
       computed: asText(reads),
       style: asStyle(reads),
       content: reads,
     };
-    const role = makeRoleLookup(fn);
-    const into = (i: number): Reads => views[role(i)];
+    const into = (i: number): Reads => views[callee.role(i)];
+    if (piped.kind === "value") addProvenance(into(argNodes.length), piped.provenance);
+    // Go refuses a call's argument count before evaluating any argument,
+    // so a refused call runs none of them, and a role is only ever asked
+    // of a slot the declaration has.
+    admitArgCount(name, fn, argNodes.length + (piped.kind === "value" ? 1 : 0), pos, ctx.source);
+    // [LAW:dataflow-not-control-flow] One dispatch path. Lazy funcs
+    // receive thunks (so they can short-circuit), eager funcs receive
+    // values — that's the only difference, and it's encoded in the
+    // shape of `args`, not in whether the gate runs. Lazy funcs declare
+    // permissive slots (e.g. `"truthy"`) so the validation is a no-op
+    // against thunks.
+    const lazy = isLazy(fn);
     const args: unknown[] = argNodes.map((n, i) => {
       const r = into(i);
       return lazy ? () => this.evalPrimary(n, scope, ctx, r) : this.evalPrimary(n, scope, ctx, r);
@@ -1713,11 +1740,9 @@ export class Engine<T> {
     // value when present, instead of colliding with "no pipe".
     if (piped.kind === "value") {
       const v = piped.value;
-      addProvenance(into(argNodes.length), piped.piped);
       args.push(lazy ? () => v : v);
     }
-
-    return this.invoke(head.ident, fn, args, cmd.pos, ctx, reads);
+    return this.invoke(name, fn, args, pos, ctx, reads);
   }
 
   // [LAW:single-enforcer] Every call of a registered function — a command
@@ -1732,7 +1757,7 @@ export class Engine<T> {
     reads: Reads,
   ): unknown {
     try {
-      enforceArgTypes(name, fn, args, pos, ctx.source, this.toString, this.fromString, this.isT);
+      checkArgTypes(name, fn, args, pos, ctx.source, this.toString, this.fromString, this.isT);
     } catch (e) {
       // The gate's own errors are positioned already; a failure it meets
       // while probing (a cyclic structure) is reported at the call as Go
@@ -1746,7 +1771,7 @@ export class Engine<T> {
     // [LAW:single-enforcer] One cast at the dispatch site. `TemplateFunc.fn`
     // declares `(...args: never[]) => unknown` so consumer impls can narrow
     // their parameter types; we erase that here, having already validated
-    // the runtime types via `enforceArgTypes`.
+    // the runtime types via `checkArgTypes`.
     let result: unknown;
     try {
       // [LAW:single-enforcer] A `marked` carrier is unwrapped here and only
@@ -1793,7 +1818,7 @@ export class Engine<T> {
     // evaluation — so the marks it stored are reported now, on the channel
     // that needs no cell.
     // A snapshot: the command's set keeps growing after this call.
-    if (fn.writes === true) ctx.decided(new Set([...allMarks(reads), ...ctx.marks]));
+    if (fn.writes === true) ctx.decided(snapshotMarks(reads, ctx.marks));
     return result;
   }
 
@@ -1815,13 +1840,16 @@ export class Engine<T> {
     return value;
   }
 
-  // A value read whole keeps its provenance's split; a field of it may
-  // expose what styled it (`(fg (pulse) "x").fg` prints the colour), so a
-  // field chain reads its receiver as text.
+  // [LAW:single-enforcer] The one place a read decides whether the value
+  // keeps its provenance's split: only a value read whole does
+  // (`readsWhole`). Every other read — a field of it, which may expose
+  // what styled it, as `(fg (pulse) "x").fg` prints the colour — goes
+  // through a view that records every mark as text.
   private evalOperand(node: Node, scope: Scope, ctx: EvalContext<T>, reads: Reads): unknown {
+    const into = readsWhole(node) ? reads : asText(reads);
     switch (node.type) {
       case "Dot":
-        return this.readDot(scope, reads);
+        return this.readDot(scope, into);
       case "Nil":
         return null;
       case "Bool":
@@ -1831,32 +1859,23 @@ export class Engine<T> {
       case "String":
         return node.value;
       case "Field":
-        return this.resolveFieldChain(
-          this.readDot(scope, asText(reads)),
-          node.idents,
-          node.pos,
-          ctx,
-        );
+        return this.resolveFieldChain(this.readDot(scope, into), node.idents, node.pos, ctx);
       case "Variable":
-        return this.resolveVariable(node.idents, scope, node.pos, ctx, reads);
+        return this.resolveVariable(node.idents, scope, node.pos, ctx, into);
       case "Identifier": {
-        const fn = this.funcs[node.ident];
-        if (!fn)
-          throw new FuncNotFoundError(node.ident, node.pos, {
-            source: ctx.source,
-            available: Object.keys(this.funcs),
-          });
-        return this.invoke(node.ident, fn, [], node.pos, ctx, reads);
+        const callee = this.funcs.get(node.ident);
+        if (callee === undefined) throw this.funcNotFound(node.ident, node.pos, ctx);
+        return this.call(node.ident, callee, [], NO_PIPE, node.pos, scope, ctx, into);
       }
       case "Chain":
         return this.resolveFieldChain(
-          this.evalPrimary(node.node, scope, ctx, asText(reads)),
+          this.evalPrimary(node.node, scope, ctx, into),
           node.fields,
           node.pos,
           ctx,
         );
       case "Pipe":
-        return this.evalPipe(node, scope, ctx, reads);
+        return this.evalPipe(node, scope, ctx, into);
       default:
         throw new EvalError(`cannot evaluate ${node.type} as a value`, node.pos, {
           source: ctx.source,
@@ -1890,22 +1909,19 @@ export class Engine<T> {
   }
 
   private resolveVariable(
-    idents: readonly string[],
+    idents: VariableNode["idents"],
     scope: Scope,
     pos: Pos,
     ctx: EvalContext<T>,
     reads: Reads,
   ): unknown {
-    const head = idents[0] ?? "$";
+    const [head, ...tail] = idents;
     const binding = lookupVar(scope, head);
     if (binding === undefined) throw undefinedVariable(head, pos, ctx);
-    const tail = idents.slice(1);
-    if (tail.length === 0) {
-      addProvenance(reads, binding.provenance);
-      return binding.value;
-    }
-    addProvenance(asText(reads), binding.provenance);
-    return this.resolveFieldChain(binding.value, tail, pos, ctx);
+    addProvenance(reads, binding.provenance);
+    return tail.length === 0
+      ? binding.value
+      : this.resolveFieldChain(binding.value, tail, pos, ctx);
   }
 
   private readDot(scope: Scope, reads: Reads): unknown {
@@ -1984,23 +2000,49 @@ export function enforceArgTypes(
   fromString: (s: string) => unknown = defaultFromString,
   isT: IsT = DEFAULT_IS_T,
 ): void {
-  const { argTypes, arity } = spec;
-  // [LAW:parse-dont-validate] The count check is the first leg of this
-  // checkpoint and it fails loudly: a call whose argument count the
-  // declared arity does not accept never reaches the slot loop, and
-  // never reaches the body. Everything below this line — and every
-  // func body downstream of it — may assume `values.length` is one the
-  // signature admits, so nothing inland counts arguments again.
-  //
-  // It runs *before* the slot loop deliberately. Too few arguments
-  // shifts the remaining ones into the wrong slots, so checking types
-  // first reports a missing argument as a type error: `substr "a"`
-  // used to complain that a string flowed into an integer slot, which
-  // is confidently wrong about which mistake the author made.
-  const accepted = acceptedArgCount(argTypes, arity);
-  if (values.length < accepted.minimum || values.length > accepted.maximum) {
-    throw new ArgCountError(funcName, accepted, values.length, pos, { source: src });
+  admitArgCount(funcName, spec, values.length, pos, src);
+  checkArgTypes(funcName, spec, values, pos, src, toString, fromString, isT);
+}
+
+// [LAW:parse-dont-validate] The count check is the first leg of the
+// gate and it fails loudly: a call whose argument count the declared
+// arity does not accept never reaches the slot loop, and never reaches
+// the body. Everything after it — and every func body downstream of it —
+// may assume the count is one the signature admits, so nothing inland
+// counts arguments again.
+//
+// It runs *before* the slot loop deliberately. Too few arguments shifts
+// the remaining ones into the wrong slots, so checking types first
+// reports a missing argument as a type error: `substr "a"` used to
+// complain that a string flowed into an integer slot, which is
+// confidently wrong about which mistake the author made. The engine runs
+// it before evaluating any argument, as Go's `evalCall` does.
+export function admitArgCount(
+  funcName: string,
+  spec: ArgSpec,
+  count: number,
+  pos: Pos,
+  src: string | undefined,
+): void {
+  const accepted = acceptedArgCount(spec.argTypes, spec.arity);
+  if (count < accepted.minimum || count > accepted.maximum) {
+    throw new ArgCountError(funcName, accepted, count, pos, { source: src });
   }
+}
+
+// The slot loop: every value against its declared type, on a count
+// `admitArgCount` has admitted.
+function checkArgTypes(
+  funcName: string,
+  spec: ArgSpec,
+  values: unknown[],
+  pos: Pos,
+  src: string | undefined,
+  toString: (value: unknown) => string,
+  fromString: (s: string) => unknown,
+  isT: IsT,
+): void {
+  const { argTypes, arity } = spec;
   // [LAW:dataflow-not-control-flow] No short-circuit. The shape of work
   // is fixed: validate every positional value against its declared
   // type. Variability lives in `argTypes` (use intent-named kinds like
@@ -2111,7 +2153,7 @@ export function enforceArgTypes(
 // No `Math.max(0, …)` floor is needed for the `"variadic"` subtraction:
 // a variadic registration declaring no slots is rejected at construct
 // time by `validateArgSpecs`, so `argTypes.length` is at least 1 here.
-function acceptedArgCount(argTypes: readonly ArgType[], arity: Arity): ArgCount {
+function acceptedArgCount(argTypes: readonly ArgSlot[], arity: Arity): ArgCount {
   switch (arity.kind) {
     case "exact":
       return { minimum: argTypes.length, maximum: argTypes.length };
@@ -2136,14 +2178,14 @@ function acceptedArgCount(argTypes: readonly ArgType[], arity: Arity): ArgCount 
 // the count check in `enforceArgTypes` pinned `values.length ===
 // argTypes.length`; `"variadic"` and `"alternating"` always have a slot
 // to index, since `validateArgSpecs` rejects either kind with none.
-function makeSlotLookup(argTypes: readonly ArgType[], arity: Arity): (i: number) => ArgType {
+function makeSlotLookup(argTypes: readonly ArgSlot[], arity: Arity): (i: number) => ArgType {
   const slotOf = makeSlotIndex(argTypes.length, arity);
-  return (i) => argTypes[slotOf(i)] as ArgType;
+  return (i) => slotType(argTypes[slotOf(i)] as ArgSlot);
 }
 
 // [LAW:single-enforcer] The one rule for which declared slot covers
-// argument `i`, read by the type gate and by `argRoles` alike, so an
-// argument's role and its type always come from the same slot.
+// argument `i`, read by the type gate and by a callee's roles alike, so
+// an argument's role and its type always come from the same slot.
 function makeSlotIndex(slots: number, arity: Arity): (i: number) => number {
   switch (arity.kind) {
     case "exact":
@@ -2155,15 +2197,38 @@ function makeSlotIndex(slots: number, arity: Arity): (i: number) => number {
   }
 }
 
-// Which `ArgRole` argument `i` of a call to `fn` has. Arguments are
-// evaluated before the count check, so an `"exact"` call with surplus
-// arguments asks past the declared slots; those read as `"computed"`,
-// the side that never under-reports, and the gate then refuses the call.
-function makeRoleLookup(fn: TemplateFunc): (i: number) => ArgRole {
-  const roles = fn.argRoles;
-  if (roles === undefined) return () => "computed";
-  const slotOf = makeSlotIndex(fn.argTypes.length, fn.arity);
-  return (i) => roles[slotOf(i)] ?? "computed";
+/**
+ * A registration as the engine calls it: the func, and the role of each
+ * argument, read off its slots once when the engine is built.
+ */
+interface Callee {
+  readonly fn: TemplateFunc;
+  // Total over every count `admitArgCount` admits, which is the only
+  // count it is asked about.
+  readonly role: (i: number) => SlotRole;
+}
+
+function toCallee(fn: TemplateFunc): Callee {
+  const roles = fn.argTypes.map(slotRole);
+  const slotOf = makeSlotIndex(roles.length, fn.arity);
+  return { fn, role: (i) => roles[slotOf(i)] as SlotRole };
+}
+
+// [LAW:single-enforcer] Whether a read keeps the value's split: only a
+// value read whole — `.`, `$x`, a call's or a parenthesized pipe's own
+// result, whose roles are applied inside it. Anything else may project
+// what styled the value, so it is text.
+function readsWhole(node: Node): boolean {
+  switch (node.type) {
+    case "Dot":
+    case "Identifier":
+    case "Pipe":
+      return true;
+    case "Variable":
+      return node.idents.length === 1;
+    default:
+      return false;
+  }
 }
 
 function matchesArgType(

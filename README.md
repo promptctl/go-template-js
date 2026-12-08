@@ -158,17 +158,19 @@ A mark follows the value into every scope it is bound into: a variable, the dot 
 
 The engine sees only what flows through arguments and returns, so a store the func does not declare is reported late. Code in your data that runs on a read must not write state the output later reads: getters, Proxy traps, `toJSON` and `toString`. As in Go, a read is a read. Among the builtins, only `call` runs data code as a call; a registered func that does so declares `writes`, as above. An action or control pipe that throws, whether in its pipe, in `fromString`, or in `emitted`, reports what it had read through `decided` before the error propagates, because the error may clear when a mark changes. `marked(...)` must be the func's return value itself. One nested inside a returned object or list is not read where it is returned: there it is opaque, an object with no fields that prints and compares the same at every frame, so the output never varies with it. A func that later returns it on its own, as `index` or `get` does, reads it with its marks, so its value never reaches the output without them. A template operand that is one (`(box).c`) raises an error naming the likely mistake. To build on a marking func from JS, `unmarked(result)` gives back `{ value, marks }` to compute with. Re-mark what you derive from it with `marked(f(value), ...marks)`; a result that drops them reports late. A func whose failure depends on a value that changes throws `marked(error, ...tokens)`, and the throw reports those tokens through `decided`. With neither hook configured, output is unchanged, and so are `referencedCalls()` and the other static facts.
 
-#### Marks that cannot change the text: `argRoles` and `styleOnly`
+#### Marks that cannot change the text: argument roles and `styleOnly`
 
-A host that lays out text can treat a change of colour more cheaply than a change of text: a colour change repaints cells where they are, while a text change can move every row after it. `marks` alone cannot say which kind a mark is, since `{{ fg (pulse) "x" }}` and `{{ eq (pulse) "red" }}` both depend on `pulse`. So a registration may declare, per `argTypes` slot, how its argument reaches the result's text, and `emitted` receives a third parameter:
+A host that lays out text can treat a change of colour more cheaply than a change of text: a colour change repaints cells where they are, while a text change can move every row after it. `marks` alone cannot say which kind a mark is, since `{{ fg (pulse) "x" }}` and `{{ eq (pulse) "red" }}` both depend on `pulse`. So an `argTypes` slot may also declare how its argument reaches the result's text, and `emitted` receives a third parameter:
 
 ```ts
 const fg = {
   fn: (color: string, child: Frag): Frag => ({ ...child, color }),
-  argTypes: ["string", "T"],
-  arity: { kind: "exact" },
   // The color never changes the text; the child's text is the result's text.
-  argRoles: ["style", "content"],
+  argTypes: [
+    { type: "string", role: "style" },
+    { type: "T", role: "content" },
+  ],
+  arity: { kind: "exact" },
 } satisfies TemplateFunc;
 
 createEngine<Frag>({
@@ -182,41 +184,9 @@ createEngine<Frag>({
 });
 ```
 
-The roles are `"computed"` (the default: the result's text may be computed from the argument), `"style"` (the result's text never depends on it: a colour, an attribute, a link's URL) and `"content"` (the result's text is the argument's text, unchanged: the text `fg` or `bold` styles). An argument takes its slot's role exactly as it takes its slot's type, so a `"variadic"` func's repeating slot and an `"alternating"` func's cycle declare a role once for every argument they cover. `argRoles` must have one entry per `argTypes` slot, and `include` declares none; `createEngine` refuses either mistake.
+A bare `ArgType` slot is one the result's text may be computed from. A slot with `role: "style"` is one the result's text never depends on: a colour, an attribute, a link's URL. A slot with `role: "content"` is one whose text is the result's text, unchanged: the text `fg` or `bold` styles. An argument takes its slot's role exactly as it takes its slot's type, so a `"variadic"` func's repeating slot and an `"alternating"` func's cycle declare a role once for every argument they cover. `include` declares no roles, and `createEngine` refuses one there or an unknown role.
 
-A mark lands in `styleOnly` only if every path it took to the emitted value keeps the text: it entered through a `"style"` argument, and from there the value went on whole, through `"content"` arguments, a variable or dot read whole, a parenthesized pipe, or the dot a `template` or `block` pushes. So `{{ fg (pulse) "x" }}`, `{{ bold (fg (pulse) "x") }}`, `{{ "x" | fg (pulse) }}` and `{{ $s := fg (pulse) "x" }}{{ $s }}` report `pulse` in `styleOnly`. Any other path may change the text, and reports the mark outside it: a `"computed"` argument of any func (`eq`, `printf`, `len`, `default`), a field of the value (`(fg (pulse) "x").color` prints the colour), an `if`/`with`/`range` decision and everything inside its arms, and a variable bound from the mark itself (`{{ $c := pulse }}{{ $c }}`). A mark that reaches the value both ways is a text mark. `marks` is the same set whatever is declared, and `decided` always receives every mark, so a hook that ignores `styleOnly` misses nothing; with no `argRoles` registered, `styleOnly` is always empty. As with `writes`, the declaration is the func's promise: a `"style"` argument the result's text does depend on reports a text change as a style change.
-
-## `ArgType` reference
-
-Every entry in `argTypes` is one of:
-
-| Kind | Accepts at runtime | Used by (examples) |
-| --- | --- | --- |
-| `"string"` | JS `string` | `upper`, `lower`, `trim`, `printf` format string |
-| `"int"` | safe-integer `number` or safe-integer-range `bigint` — a Go `int` parameter, so a fractional is refused as Go refuses `repeat 2.7 "x"`; gate normalizes to `number` | built-in `slice` indices, `repeat`, `substr`, `trunc`, `until`, `seq`, `chunk`, `splitn`, `round`'s precision |
-| `"truncating-int"` | finite `number` or safe-integer-range `bigint` — the numeric half of sprig's `cast.ToInt64` read of an `interface{}` parameter (the cast's string/bool/nil conversions are refused); gate truncates toward zero (`max 1.5 2.5` → `2`, as in Go) | `add`, `add1`, `sub`, `mul`, `div`, `mod`, `max`, `min`, sprig's list `slice` |
-| `"float"` | any `number` (including `NaN`/`±Infinity` — legitimate IEEE-754 floats) or `bigint` whose `Number()` is finite; gate normalizes to `number` via `Number(v)` | `addf`, `subf`, `mulf`, `divf`, `maxf`, `minf` |
-| `"bool"` | `typeof === "boolean"` | (rare; most boolean slots use `"truthy"`) |
-| `"T"` | A value the engine's `isT` accepts (default: a string) | consumer-defined typed funcs returning `T` |
-| `"ordered"` | `string`, `number`, `bigint`, or `boolean` | `lt`, `le`, `gt`, `ge` — additionally requires both slots share a kind |
-| `"comparable"` | `"ordered"` ∪ nil ∪ arrays / Maps / Sets / plain objects (deep-equal) | `eq`, `ne` |
-| `"list"` | `Array.isArray` | `first`, `last`, `rest`, `uniq`, `concat`, `chunk` |
-| `"dict"` | plain object only (not `Map`, not class instance) | `get`, `keys`, `values`, `pluck`, `merge` |
-| `"sized"` | `string` ∪ array ∪ `Map` ∪ `Set` ∪ plain object | `len` |
-| `"stringifiable"` | a value Go's `%v` can print: `string`, nil, a scalar, a T the engine's `toString` flattens, an object with its own `toString`, a class instance (printed as a Go struct, `{alice 30}`), or a list/map of those (a `Set`, a function or a symbol is refused) | `print`, `println`, `printf`, `html`, `js`, `urlquery` |
-| `"liftable"` | `T`, or `string` (lifted to `T` via the engine's `fromString` before the body runs) | consumer-defined funcs that accept either a `T` fragment or a bare text literal at a slot |
-| `"callable"` | `typeof === "function"` | `call` (first slot) |
-| `"collection"` | `string` ∪ array ∪ `Map` ∪ plain object | `index` (receiver slot) |
-| `"index-key"` | `string`, `number`, or `bigint` | `index` (key slots) |
-| `"sliceable"` | `string` or array | `slice` (receiver slot) |
-| `"truthy"` | anything (truthiness context) | `not`, `and`, `or`, `default`, `empty`, `coalesce`, `ternary` |
-| `"reflective"` | anything (type-inspection context) | `kindOf`, `typeOf`, `kindIs`, `typeIs`, `typeIsLike` |
-| `"serializable"` | anything `JSON.stringify`-encodable (rejects functions, symbols, `bigint`) | `toJson`, `toPrettyJson` |
-| `"value"` | anything (genuinely heterogeneous, by intent) | `list` constructor, `deepEqual`, `deepCopy`, `prepend` / `append` items |
-
-The legacy `"any"` kind was removed in epic `template-laws-3gt`. Slots that genuinely accept anything now declare their *intent* (`"truthy"` / `"reflective"` / `"value"` / `"serializable"`); slots that did not are pinned to their precise kind so the gate enforces the constraint instead of leaking it into func bodies.
-
-A slot naming a kind that is not in this table — a stale `["number" as ArgType]`, or any registration from a JS caller with no compile-time guard — is rejected by `createEngine`, naming the func and the slot. That check is at construct time rather than at the gate on purpose: the kind a slot declares is a fact about the declaration, so it is knowable before a template is ever parsed, and reporting it there means a consumer sees it against the line that wrote it instead of mid-render.
+A mark lands in `styleOnly` only if every path it took to the emitted value keeps the text: it entered through a `"style"` argument, and from there the value went on whole, through `"content"` arguments, a variable or dot read whole, a parenthesized pipe, or the dot a `template` or `block` pushes. So `{{ fg (pulse) "x" }}`, `{{ bold (fg (pulse) "x") }}`, `{{ "x" | fg (pulse) }}` and `{{ $s := fg (pulse) "x" }}{{ $s }}` report `pulse` in `styleOnly`. Any other path may change the text, and reports the mark outside it: an argument of any func in a slot with no role (`eq`, `printf`, `len`, `default`), a field of the value (`(fg (pulse) "x").color` prints the colour), an `if`/`with`/`range` decision and everything inside its arms, and a variable bound from the mark itself (`{{ $c := pulse }}{{ $c }}`). A mark that reaches the value both ways is a text mark. `marks` is the same set whatever is declared, and `decided` always receives every mark, so a hook that ignores `styleOnly` misses nothing; with no roles declared, `styleOnly` is always empty. As with `writes`, the declaration is the func's promise: a `"style"` argument the result's text does depend on reports a text change as a style change.
 
 ### Arity
 
@@ -228,7 +198,7 @@ Every registration declares an `arity`, which says how many arguments the func t
 | `{ kind: "variadic" }` | At least `argTypes.length - 1` arguments. One slot per Go parameter, the repeating one last, so every excess argument is validated against it. |
 | `{ kind: "alternating", minimum: n }` | At least `n` arguments, with `argTypes` read as a *cycle*: the slot for argument `i` is `argTypes[i % argTypes.length]`. |
 
-The gate enforces those counts before the func body runs, and rejects a call it does not accept with an `ArgCountError` carrying the position and a source caret. The message mirrors Go's: `wrong number of args for upper: want 1 got 2` for a fixed-arity signature, `want at least 1 got 0` for a variadic one. The counts themselves are pinned against Go's real signatures by `go-arity.test.ts`, so the gate rejects exactly what Go rejects — note that `add` is `func(i ...interface{})` in sprig, so `{{ add 1 }}` and even `{{ add }}` are legal calls there and here.
+The gate enforces those counts before any argument is evaluated, as Go does, and rejects a call it does not accept with an `ArgCountError` carrying the position and a source caret. The message mirrors Go's: `wrong number of args for upper: want 1 got 2` for a fixed-arity signature, `want at least 1 got 0` for a variadic one. The counts themselves are pinned against Go's real signatures by `go-arity.test.ts`, so the gate rejects exactly what Go rejects — note that `add` is `func(i ...interface{})` in sprig, so `{{ add 1 }}` and even `{{ add }}` are legal calls there and here.
 
 A func body therefore never sees a wrong argument count, and never needs to check for one.
 

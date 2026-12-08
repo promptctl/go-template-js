@@ -106,20 +106,29 @@ function animated(mark: boolean): FuncMap {
   };
 }
 
+// Every engine in this file runs this func set, plus what a block adds.
+function funcs(mark: boolean): FuncMap {
+  return {
+    ...sprigMath(),
+    ...sprigConversions(),
+    ...sprigDefaults(),
+    ...sprigDicts(),
+    ...sprigLists(),
+    ...animated(mark),
+    include,
+  };
+}
+
+const isFrag = (v: unknown): v is Frag => typeof v === "object" && v !== null && "text" in v;
+
 function engine(opts: { mark?: boolean; hooks?: boolean; decided?: unknown[][] } = {}) {
   const { mark = true, hooks = true, decided = [] } = opts;
   return createEngine<Frag>({
     fromString: (s) => ({ text: s }),
     toString: (f) => f.text,
-    isT: (v): v is Frag => typeof v === "object" && v !== null && "text" in v,
-    funcs: {
-      ...sprigMath(),
-      ...sprigConversions(),
-      ...sprigDefaults(),
-      ...sprigDicts(),
-      ...sprigLists(),
-      ...animated(mark),
-    },
+    isT: isFrag,
+    concat: (parts) => ({ text: parts.map((p) => p.text).join("") }),
+    funcs: funcs(mark),
     ...(hooks
       ? {
           emitted: (value: Frag, marks: ReadonlySet<unknown>) => ({ ...value, marks: [...marks] }),
@@ -450,15 +459,16 @@ function styling(): FuncMap {
   return {
     fg: {
       fn: (colour: string, child: unknown): Styled => ({ text: textOf(child), fg: colour }),
-      argTypes: ["string", "value"],
+      argTypes: [
+        { type: "string", role: "style" },
+        { type: "value", role: "content" },
+      ],
       arity: { kind: "exact" },
-      argRoles: ["style", "content"],
     },
     bold: {
       fn: (child: unknown): Styled => ({ text: textOf(child), bold: true }),
-      argTypes: ["value"],
+      argTypes: [{ type: "value", role: "content" }],
       arity: { kind: "exact" },
-      argRoles: ["content"],
     },
     // child, then any number of colours: the repeating slot is "style".
     tint: {
@@ -466,9 +476,11 @@ function styling(): FuncMap {
         text: textOf(child),
         fg: colours.join(" "),
       }),
-      argTypes: ["value", "string"],
+      argTypes: [
+        { type: "value", role: "content" },
+        { type: "string", role: "style" },
+      ],
       arity: { kind: "variadic" },
-      argRoles: ["content", "style"],
     },
     // A black run is the bare text, whose fields live on its prototype: the
     // same text with no own keys, so a range over it runs no iteration.
@@ -477,9 +489,11 @@ function styling(): FuncMap {
         colour === "#000000"
           ? (Object.create({ text: textOf(child) }) as Styled)
           : { text: textOf(child), fg: colour },
-      argTypes: ["string", "value"],
+      argTypes: [
+        { type: "string", role: "style" },
+        { type: "value", role: "content" },
+      ],
       arity: { kind: "exact" },
-      argRoles: ["style", "content"],
     },
     // colour, text, colour, text …: the cycle alternates "style", "content".
     runs: {
@@ -489,9 +503,11 @@ function styling(): FuncMap {
           .map(textOf)
           .join(""),
       }),
-      argTypes: ["string", "value"],
+      argTypes: [
+        { type: "string", role: "style" },
+        { type: "value", role: "content" },
+      ],
       arity: { kind: "alternating", minimum: 2 },
-      argRoles: ["style", "content"],
     },
   };
 }
@@ -501,18 +517,9 @@ function runStyled(src: string, scope: unknown = {}) {
   const out = createEngine<Styled>({
     fromString: (s) => ({ text: s }),
     toString: (f) => f.text,
-    isT: (v): v is Styled => typeof v === "object" && v !== null && "text" in v,
+    isT: isFrag,
     concat: (parts) => ({ text: parts.map((p) => p.text).join("") }),
-    funcs: {
-      ...sprigMath(),
-      ...sprigConversions(),
-      ...sprigDefaults(),
-      ...sprigDicts(),
-      ...sprigLists(),
-      ...animated(true),
-      ...styling(),
-      include,
-    },
+    funcs: { ...funcs(true), ...styling() },
     emitted: (value, marks, styleOnly) => ({
       ...value,
       marks: [...marks],
@@ -622,9 +629,9 @@ describe("provenance: registrations that declare no roles report as before", () 
     createEngine<Frag>({
       fromString: (s) => ({ text: s }),
       toString: (f) => f.text,
-      isT: (v): v is Frag => typeof v === "object" && v !== null && "text" in v,
+      isT: isFrag,
       concat: (parts) => ({ text: parts.map((p) => p.text).join("") }),
-      funcs: { ...sprigMath(), ...animated(true), include },
+      funcs: funcs(true),
       emitted: (value, marks, styleOnly) => {
         seen.push({ marks: [...marks], styleOnly: [...styleOnly] });
         return value;
@@ -637,7 +644,7 @@ describe("provenance: registrations that declare no roles report as before", () 
   });
 });
 
-describe("argRoles is checked when the engine is built", () => {
+describe("argument roles are checked when the engine is built", () => {
   const build = (fn: Partial<FuncMap[string]>) => () =>
     createEngine<string>({
       fromString: (s) => s,
@@ -646,21 +653,42 @@ describe("argRoles is checked when the engine is built", () => {
       },
     });
 
-  it("one role per slot", () => {
-    expect(build({ argRoles: ["style"] })).toThrow(
-      "EngineConfig.funcs.f: argRoles has 1 entries for 2 argTypes; declare one role per slot",
+  it("only the declared roles", () => {
+    expect(build({ argTypes: ["string", { type: "value", role: "colour" as never }] })).toThrow(
+      'EngineConfig.funcs.f: argTypes[1].role is "colour", which is not an ArgRole; declare one of style, content',
     );
   });
 
-  it("only the declared roles", () => {
-    expect(build({ argRoles: ["style", "colour" as never] })).toThrow(
-      /argRoles\[1\] is "colour", which is not an ArgRole/,
+  it("a slot's type is checked inside a role", () => {
+    expect(build({ argTypes: [{ type: "number" as never, role: "style" }, "value"] })).toThrow(
+      /argTypes\[0\] is "number", which is not an ArgType/,
+    );
+  });
+
+  it("a hole in the slots is refused", () => {
+    const holed = new Array(2) as FuncMap[string]["argTypes"][number][];
+    holed[1] = "value";
+    expect(build({ argTypes: holed })).toThrow(
+      /argTypes\[0\] is undefined, which is not an ArgType/,
     );
   });
 
   it("include takes none: its name argument chooses the text", () => {
-    expect(build({ ...include, argRoles: ["style", "computed"] })).toThrow(
-      /include declares no argRoles/,
+    expect(build({ ...include, argTypes: [{ type: "string", role: "style" }, "value"] })).toThrow(
+      /include declares no argument roles/,
     );
+  });
+});
+
+describe("a call's argument count is refused before any argument runs", () => {
+  it("as Go does: the surplus write never happens", () => {
+    const { decided } = { decided: [] as unknown[][] };
+    const e = engine({ decided });
+    const data: Record<string, unknown> = {};
+    expect(() => e.parse(`{{ fg "#fff" "x" (set . "k" (${STEP})) }}`).evaluate(data)).toThrow(
+      /wrong number of args for fg/,
+    );
+    expect(data).toEqual({});
+    expect(decided).toEqual([[]]);
   });
 });

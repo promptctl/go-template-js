@@ -45,6 +45,7 @@ import {
   TypeMismatchError,
 } from "../index.js";
 import { defaultBuiltins } from "./builtins.js";
+import { slotType } from "./evaluator.js";
 
 const allSprig = (): FuncMap => ({
   ...sprigConversions(),
@@ -287,9 +288,11 @@ const witnessScope = (values: readonly unknown[]): Record<string, unknown> =>
 
 describe("arity gate — no type rejection escapes the TemplateError hierarchy", () => {
   const cases = everyRegistration.flatMap(([name, fn]) =>
-    fn.argTypes.flatMap((declared, slot) =>
-      hasRejectWitness(declared) ? [{ name, fn, slot, declared }] : [],
-    ),
+    fn.argTypes
+      .map(slotType)
+      .flatMap((declared, slot) =>
+        hasRejectWitness(declared) ? [{ name, fn, slot, declared }] : [],
+      ),
   );
 
   it("sweeps a slot of most shipped registrations, builtins included", () => {
@@ -309,7 +312,9 @@ describe("arity gate — no type rejection escapes the TemplateError hierarchy",
       // a future registration whose minimum outruns its declared slots
       // reddens here instead of quietly turning this case into a count
       // rejection that would pass for the wrong reason.
-      const values = fn.argTypes.map((t, i) => (i === slot ? REJECTED[declared] : ACCEPTED[t]));
+      const values = fn.argTypes
+        .map(slotType)
+        .map((t, i) => (i === slot ? REJECTED[declared] : ACCEPTED[t]));
       expect(
         documentedBounds(fn).minimum,
         `${name} declares fewer slots than its minimum`,
