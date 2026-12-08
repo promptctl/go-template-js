@@ -470,6 +470,11 @@ function styling(): FuncMap {
       argTypes: [{ type: "value", role: "content" }],
       arity: { kind: "exact" },
     },
+    uppercase: {
+      fn: (child: unknown): Styled => ({ text: textOf(child).toUpperCase() }),
+      argTypes: [{ type: "value", role: "content" }],
+      arity: { kind: "exact" },
+    },
     // child, then any number of colours: the repeating slot is "style".
     tint: {
       fn: (child: unknown, ...colours: string[]): Styled => ({
@@ -562,6 +567,12 @@ describe("provenance: a mark that reaches an emission only through a style argum
     const { out } = runStyled(src);
     expect(out.at(-1)?.text).toMatch(/^(x|ab)$/);
     expect(sides(out.at(-1))).toEqual({ text: new Set(), style: new Set([STEPPED]) });
+  });
+
+  it("content can transform the text independently of its style", () => {
+    const { out } = runStyled(`{{ uppercase (fg (${STEP}) "x") }}`);
+    expect(out[0]?.text).toBe("X");
+    expect(sides(out[0])).toEqual({ text: new Set(), style: new Set([STEPPED]) });
   });
 
   it("each mark keeps its own side when both reach one emission", () => {
