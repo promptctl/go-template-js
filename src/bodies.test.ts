@@ -417,6 +417,26 @@ const CORPUS: readonly (readonly [string, string, readonly StaticValue[]])[] = [
     '{{range .items}}{{$r := $.a}}{{range .items}}{{else}}{{if true}}{{$r = $.b}}{{break}}{{end}}{{$r = $.a}}{{end}}{{include "q" $r}}{{end}}',
     [UNKNOWN],
   ],
+  [
+    "a break in an arm leaves the rest of the body traced",
+    '{{range .items}}{{if .c}}{{break}}{{end}}{{include "p" $.a}}{{end}}',
+    [data("a")],
+  ],
+  [
+    "a break in one arm leaves the other traced",
+    '{{range .items}}{{if .c}}{{break}}{{else}}{{include "p" $.y}}{{probe "r:arm" $.x}}{{end}}{{end}}',
+    [data("y")],
+  ],
+  [
+    "a continue in a with leaves its else traced",
+    '{{range .items}}{{with .c}}{{continue}}{{else}}{{template "p" $.y}}{{end}}{{end}}',
+    [data("y")],
+  ],
+  [
+    "a break in each arm of a range's else",
+    '{{range .items}}{{$r := $.a}}{{range .items}}{{else}}{{if $.c}}{{$r = $.a}}{{break}}{{else}}{{$r = $.b}}{{break}}{{end}}{{end}}{{include "q" $r}}{{end}}',
+    [UNKNOWN],
+  ],
   ["template without data", '{{template "q"}}{{template "p" .a}}', [literal(null), data("a")]],
   ["block", '{{block "b" .a}}{{probe "enter:b" $}}{{include "p" .}}{{end}}', [data("a")]],
   ["chain", '{{include "p" (.a).b}}{{probe "r:chain" (.a).x}}', [data("a", "b")]],

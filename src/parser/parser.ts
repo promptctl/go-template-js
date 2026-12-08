@@ -77,11 +77,11 @@ export interface DefineEntry {
  * name its inherited set already holds (the same `redefinition` error as two
  * declarations in one source), so nearest-first never actually shadows.
  */
-// [LAW:one-source-of-truth] The parser is the only place a Defines is built
-// and the evaluator the only reader of its entries — both captured from the
-// static block below, the same way Engine reaches Template's private
-// constructor — so the public surface carries neither a constructor nor an
-// AST-returning method.
+// [LAW:one-source-of-truth] The parser is the only place a Defines is built,
+// and its entries are read only inside the package (evaluation, and static
+// introspection's `defineEntries`) — all captured from the static block
+// below, the same way Engine reaches Template's private constructor — so the
+// public surface carries neither a constructor nor an AST-returning method.
 let chainDefines: (own: ReadonlyMap<string, DefineEntry>, parent: Defines) => Defines;
 let readDefine: (defines: Defines, name: string) => DefineEntry | undefined;
 let readLinks: (defines: Defines) => ReadonlyMap<string, DefineEntry>[];
@@ -147,8 +147,8 @@ export interface ParseResult {
   readonly defines: Defines;
   /**
    * The sub-templates this source itself declared, by `{{define "name"}}` /
-   * `{{block}}` — what static introspection describes; the inherited set is
-   * described by the parse that declared it.
+   * `{{block}}` — what `referencedFunctions` and `referencedCalls` describe.
+   * `bodies()` describes the inherited set too, through `defines`.
    */
   readonly ownDefines: ReadonlyMap<string, DefineEntry>;
   /** Original source text — preserved for error snippets and Template.source. */

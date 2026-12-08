@@ -144,37 +144,44 @@ const NIL: StaticValue = Object.freeze({ kind: "literal", value: null });
 type StaticScope = Scope<StaticValue>;
 
 /**
- * Where a path through a body stops before its next statement, thrown as
- * the evaluator throws its errors and signals: a refusal, which ends every
- * run that gets there; a `{{continue}}`, which resumes its range's next
- * iteration; a `{{break}}`, which resumes after its range in `scope`.
+ * Thrown where an expression is refused: every run that gets there fails
+ * there, as the evaluator throws. An expression has no arms to trace past
+ * it, so the statement holding it catches it (`list`) and ends its path.
  */
-class PathEnd {
-  constructor(
-    readonly kind: "refused" | "break" | "continue",
-    readonly scope: StaticScope,
-  ) {}
-}
+const REFUSED = Object.freeze({ kind: "refused" as const });
 
 class Tracer {
   readonly calls: TemplateCall[] = [];
   readonly references: FieldReference[] = [];
+  // The state a path falls through to the next statement in, or `undefined`
+  // where none does: every path here was refused or broke or continued.
   // A body starts as the evaluator's does: `.` and `$` are both the data.
-  private scope: StaticScope = rootScope(DATA);
+  private reached: StaticScope | undefined = rootScope(DATA);
+  // The state at each `{{break}}` its range has not yet taken.
+  private breaks: StaticScope[] = [];
 
   constructor(
     private readonly classify: ClassifyCommand,
     private readonly defines: Defines,
   ) {}
 
-  // A whole body: a refusal ends it, and the parser keeps every `break`
-  // and `continue` inside a range.
+  // A whole body; the parser keeps every `break` and `continue` inside a range.
   body(list: ListNode): void {
-    this.reach(() => this.list(list));
+    this.list(list);
   }
 
+  // Each statement runs only where some path reaches it, and a refusal ends
+  // the path at the statement it is in.
   private list(list: ListNode): void {
-    for (const node of list.nodes) this.statement(node);
+    for (const node of list.nodes) {
+      if (this.reached === undefined) return;
+      try {
+        this.statement(node);
+      } catch (e) {
+        if (e !== REFUSED) throw e;
+        this.reached = undefined;
+      }
+    }
   }
 
   private statement(node: Node): void {
@@ -182,10 +189,16 @@ class Tracer {
       case "Text":
       case "Comment":
         return;
+      // A `break` resumes after its range, in the state it left; a
+      // `continue` resumes at the next iteration, which the range's own
+      // state for any iteration describes. Either way this path ends here.
       case "Break":
-        throw new PathEnd("break", this.scope);
+        this.breaks.push(this.scope);
+        this.reached = undefined;
+        return;
       case "Continue":
-        throw new PathEnd("continue", this.scope);
+        this.reached = undefined;
+        return;
       case "Action":
         this.pipe(node.pipe);
         return;
@@ -240,12 +253,11 @@ class Tracer {
     this.within(constructFrame, () => {
       const value = this.pipe(node.pipe);
       const afterPipe = this.fork();
-      const bodyEnd = this.reach(() => body(value));
-      this.scope = afterPipe;
-      const elseEnd = this.reach(() => {
-        if (node.elseList) this.list(node.elseList);
-      });
-      this.settle([bodyEnd, elseEnd]);
+      body(value);
+      const bodyEnd = this.reached;
+      this.reached = afterPipe;
+      if (node.elseList) this.list(node.elseList);
+      this.reached = joinReached([bodyEnd, this.reached]);
     });
   }
 
@@ -267,30 +279,21 @@ class Tracer {
       // body declares itself, which no iteration carries to the next.
       for (const name of assignedIn([node.list])) assignVar(this.scope, name, UNKNOWN);
       const anyIteration = this.fork();
+      const enclosingBreaks = this.breaks;
       // Wherever the body ends, the next iteration or the range's end
-      // resumes from a state `anyIteration` describes.
-      this.ending(
-        () => {
-          this.within(
-            (scope) => pushScope(scope, UNKNOWN),
-            () => this.list(node.list),
-          );
-          return undefined;
-        },
-        () => undefined,
+      // resumes from a state `anyIteration` describes, so its own ends and
+      // breaks are not joined.
+      this.breaks = [];
+      this.within(
+        (scope) => pushScope(scope, UNKNOWN),
+        () => this.list(node.list),
       );
-      this.scope = zeroIterations;
-      const elseEnd = this.ending(
-        () => {
-          if (node.elseList) this.list(node.elseList);
-          return this.scope;
-        },
-        (end) => {
-          if (end.kind === "continue") throw end;
-          return end.kind === "break" ? frameAt(end.scope, depth) : undefined;
-        },
-      );
-      this.settle([anyIteration, elseEnd]);
+      this.breaks = [];
+      this.reached = zeroIterations;
+      if (node.elseList) this.list(node.elseList);
+      const elseBreaks = this.breaks.map((state) => frameAt(state, depth));
+      this.breaks = enclosingBreaks;
+      this.reached = joinReached([anyIteration, this.reached, ...elseBreaks]);
     });
   }
 
@@ -310,7 +313,7 @@ class Tracer {
       case "primary":
         return this.operand(head);
       case "refused":
-        throw new PathEnd("refused", this.scope);
+        throw REFUSED;
       case "eager":
         this.operands(args);
         return UNKNOWN;
@@ -341,16 +344,21 @@ class Tracer {
 
   // Each operand runs only if every one before it let the call go on, so
   // the state after is any of the states before each operand but the
-  // first, or the one after the last.
+  // first, or the one after the last, if no operand was refused.
   private shortCircuit(nodes: readonly Node[]): void {
     const stops: StaticScope[] = [];
-    const end = this.reach(() => {
+    let end: StaticScope | undefined;
+    try {
       for (const node of nodes) {
         stops.push(this.fork());
         this.operand(node);
       }
-    });
-    this.settle([...stops.slice(1), end]);
+      end = this.scope;
+    } catch (e) {
+      if (e !== REFUSED) throw e;
+    }
+    this.reached = joinReached([...stops.slice(1), end]);
+    if (this.reached === undefined) throw REFUSED;
   }
 
   private operand(node: Node): StaticValue {
@@ -378,7 +386,7 @@ class Tracer {
       // A func named as an operand is a call with no operands; its result is
       // only known by running it.
       case "Identifier":
-        if (this.classify(node, 0) === "refused") throw new PathEnd("refused", this.scope);
+        if (this.classify(node, 0) === "refused") throw REFUSED;
         return UNKNOWN;
       case "Text":
       case "Comment":
@@ -411,12 +419,19 @@ class Tracer {
   // A name no define holds is refused where it resolves, as the evaluator's
   // `definedEntry` refuses it.
   private resolve(name: string): void {
-    if (lookupDefine(this.defines, name) === undefined) throw new PathEnd("refused", this.scope);
+    if (lookupDefine(this.defines, name) === undefined) throw REFUSED;
   }
 
   // ---------------------------------------------------------------------
   // Scope: the shared chain (src/scope.ts), binding static values.
   // ---------------------------------------------------------------------
+
+  // The state the statement or expression being traced runs in. Only a
+  // reached statement is traced (`list`), so there is one.
+  private get scope(): StaticScope {
+    if (this.reached === undefined) throw new Error("internal: tracing an unreached point");
+    return this.reached;
+  }
 
   private dot(): StaticValue {
     return this.scope.dot;
@@ -426,63 +441,34 @@ class Tracer {
   // same frames.
   private within(enter: (scope: StaticScope) => StaticScope, run: () => void): void {
     const depth = depthOf(this.scope);
-    this.scope = enter(this.scope);
+    this.reached = enter(this.scope);
     run();
-    this.scope = frameAt(this.scope, depth);
+    this.reached = this.reached && frameAt(this.reached, depth);
   }
 
   // Reading or assigning a name no frame declared is the evaluator's
   // "undefined variable" refusal.
   private lookup(name: string): StaticValue {
     const value = lookupVar(this.scope, name);
-    if (value === undefined) throw new PathEnd("refused", this.scope);
+    if (value === undefined) throw REFUSED;
     return value;
   }
 
   private bind(name: string, isAssign: boolean, value: StaticValue): void {
     if (!isAssign) declareVar(this.scope, name, value);
-    else if (!assignVar(this.scope, name, value)) throw new PathEnd("refused", this.scope);
+    else if (!assignVar(this.scope, name, value)) throw REFUSED;
   }
 
   private fork(): StaticScope {
     return copyScope(this.scope);
   }
+}
 
-  // The state `run` ends in, or `undefined` where every run through it is
-  // refused; a `break` or `continue` goes on to its range.
-  private reach(run: () => void): StaticScope | undefined {
-    return this.ending(
-      () => {
-        run();
-        return this.scope;
-      },
-      (end) => {
-        if (end.kind !== "refused") throw end;
-        return undefined;
-      },
-    );
-  }
-
-  // `run`'s end state, or what `stopped` makes of the path end it threw.
-  private ending(
-    run: () => StaticScope | undefined,
-    stopped: (end: PathEnd) => StaticScope | undefined,
-  ): StaticScope | undefined {
-    try {
-      return run();
-    } catch (e) {
-      if (!(e instanceof PathEnd)) throw e;
-      return stopped(e);
-    }
-  }
-
-  // Where paths meet, the state is the join of those that get there; with
-  // none, no run gets past this point.
-  private settle(ends: readonly (StaticScope | undefined)[]): void {
-    const [first, ...rest] = ends.filter((end) => end !== undefined);
-    if (first === undefined) throw new PathEnd("refused", this.scope);
-    this.scope = rest.reduce(joinScopes, first);
-  }
+// Where paths meet, the state is the join of those that get there; with
+// none, no path gets past.
+function joinReached(states: readonly (StaticScope | undefined)[]): StaticScope | undefined {
+  const [first, ...rest] = states.filter((state) => state !== undefined);
+  return first && rest.reduce(joinScopes, first);
 }
 
 function depthOf(scope: StaticScope): number {

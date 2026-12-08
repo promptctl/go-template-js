@@ -87,11 +87,9 @@ function projectArg(node: Node): ReferencedArg {
     }
     case "Pipe": {
       if (node.decls.length !== 0 || node.cmds.length !== 1) return DYNAMIC_ARG;
-      const cmd = node.cmds[0];
-      if (cmd === undefined) return DYNAMIC_ARG;
-      const head = cmd.args[0];
-      if (head === undefined || head.type !== "Identifier") return DYNAMIC_ARG;
-      return { kind: "call", name: head.ident, args: cmd.args.slice(1).map(projectArg) };
+      const [head, ...args] = node.cmds[0].args;
+      if (head.type !== "Identifier") return DYNAMIC_ARG;
+      return { kind: "call", name: head.ident, args: args.map(projectArg) };
     }
     default:
       return DYNAMIC_ARG;
@@ -113,7 +111,7 @@ export function collectReferencedCalls(parsed: ParseResult): readonly Referenced
   walkOwnBodies(parsed, (node) => {
     if (node.type !== "Command") return;
     const head = node.args[0];
-    if (head === undefined || head.type !== "Identifier") return;
+    if (head.type !== "Identifier") return;
     const argExprs = node.args.slice(1).map(projectArg);
     calls.push({
       name: head.ident,
