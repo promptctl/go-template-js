@@ -60,6 +60,14 @@ import {
 } from "../parser/parser.js";
 import type { Pos } from "../parser/pos.js";
 import { assignedIn } from "../parser/walk.js";
+import {
+  assignVar,
+  constructFrame,
+  declareVar,
+  lookupVar,
+  pushScope,
+  rootScope,
+} from "../scope.js";
 import { MISSING, walkFieldChain } from "./access.js";
 import {
   defaultBuiltins,
@@ -90,16 +98,7 @@ import {
   unionMarks,
   withArm,
 } from "./marks.js";
-import {
-  assignVar,
-  type Binding,
-  declareVar,
-  lookupVar,
-  markVar,
-  pushScope,
-  rootScope,
-  type Scope,
-} from "./scope.js";
+import { type Binding, markVar, type Scope } from "./scope.js";
 import { bindTruth, isTruthy } from "./truthy.js";
 
 // ---------------------------------------------------------------------------
@@ -1010,11 +1009,12 @@ export class Template<T> {
    *
    * Which funcs are `include`, which short-circuit, and which counts each
    * accepts are this template's engine's, so inherited bodies are traced as
-   * this engine would run them. A call the engine refuses before evaluating
-   * its operands (an unknown func, a count it does not accept, a `template`
-   * naming no define) is not reported, and neither is anything inside its
-   * operands, which never run; a `{{block}}` whose name a define already
-   * holds never runs its own body, which is not reported.
+   * this engine would run them. Each body reports what some run of it can
+   * reach: a path ends where evaluation would stop on it — a refusal (an
+   * unknown func, a count it does not accept, a name no define or variable
+   * holds), a `{{break}}`, a `{{continue}}` — and nothing past that point on
+   * it is reported. A `{{block}}` whose name a define already holds never
+   * runs its own body, which is not reported.
    *
    * Like {@link referencedCalls} this is a STATIC fact: nothing is evaluated
    * and no func is called. It is traced on each call and not retained, so
@@ -1546,9 +1546,6 @@ export class Engine<T> {
   // depend on what its pipe consumed up to that call, not on what an
   // enclosing pipe read beside it.
   private evalPipe(pipe: PipeNode, scope: Scope, ctx: EvalContext<T>, reads: Reads): unknown {
-    if (pipe.cmds.length === 0) {
-      throw new EvalError("empty pipeline", pipe.pos, { source: ctx.source });
-    }
     // Each command collects into its own `Reads`, and takes in the one
     // before it with the piped value, through that argument's role; the
     // last one is what the pipe's value depends on.
@@ -1559,12 +1556,13 @@ export class Engine<T> {
     // once a call admits it, so a static refusal (an unknown func, a
     // primary given a piped value, a wrong count) reports none of the
     // marks it carried: no mark can clear those errors.
+    const [first, ...rest] = pipe.cmds;
     try {
-      value = this.evalCommand(pipe.cmds[0] as CommandNode, scope, ctx, NO_PIPE, inputs);
-      for (let i = 1; i < pipe.cmds.length; i++) {
+      value = this.evalCommand(first, scope, ctx, NO_PIPE, inputs);
+      for (const cmd of rest) {
         const piped = { kind: "value", value, provenance: inputs } as const;
         inputs = newReads();
-        value = this.evalCommand(pipe.cmds[i] as CommandNode, scope, ctx, piped, inputs);
+        value = this.evalCommand(cmd, scope, ctx, piped, inputs);
       }
     } finally {
       addProvenance(reads, inputs);
@@ -1606,11 +1604,7 @@ export class Engine<T> {
     piped: Piped,
     reads: Reads,
   ): unknown {
-    if (cmd.args.length === 0) {
-      throw new EvalError("empty command", cmd.pos, { source: ctx.source });
-    }
-    const head = cmd.args[0] as Node;
-    const argNodes = cmd.args.slice(1);
+    const [head, ...argNodes] = cmd.args;
     const dispatch = this.dispatch(head, argNodes.length + (piped.kind === "value" ? 1 : 0));
     switch (dispatch.kind) {
       case "primary":
@@ -2495,13 +2489,6 @@ function humanArgType(t: ArgType): string {
       throw new Error(`invalid ArgType: ${String(_exhaustive)}`);
     }
   }
-}
-
-// [LAW:single-enforcer] The frame every `if`, `with` and `range` opens,
-// spanning its pipe, its body and its else, so a `:=` anywhere in the
-// construct ends with it, as Go marks and pops its variable stack.
-function constructFrame(scope: Scope): Scope {
-  return pushScope(scope, scope.dot);
 }
 
 // [LAW:single-enforcer] Reading and assigning an undeclared variable

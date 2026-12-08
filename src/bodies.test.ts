@@ -111,7 +111,7 @@ describe("Template.bodies — what reaches an include", () => {
 
   it("reports a computed name as computed, never as a literal", () => {
     const template = parse(
-      '{{include .name .}}{{include (print "part") .}}{{$n := "part"}}{{include $n .}}{{"part" | include .}}',
+      `${PART}{{include .name .}}{{include (print "part") .}}{{$n := "part"}}{{include $n .}}{{"part" | include .}}`,
     );
     expect(body(template, null).calls.map((c) => c.callee)).toEqual([
       { kind: "computed", value: data("name") },
@@ -122,7 +122,7 @@ describe("Template.bodies — what reaches an include", () => {
   });
 
   it("follows include under whatever name it is registered", () => {
-    const template = parse('{{partial "part" .a}}');
+    const template = parse(`${PART}{{partial "part" .a}}`);
     expect(callData(template)).toEqual([data("a")]);
   });
 
@@ -195,7 +195,7 @@ describe("Template.bodies — values only evaluation determines are unknown", ()
     ["a field of a function's result", '{{include "p" (print .).x}}'],
     ["zero or negative zero", '{{$v := 0}}{{if .c}}{{$v = -0.0}}{{end}}{{include "p" $v}}'],
   ])("%s", (_case, source) => {
-    expect(callData(parse(source)).at(-1)).toEqual(UNKNOWN);
+    expect(callData(parse(`{{define "p"}}{{end}}${source}`)).at(-1)).toEqual(UNKNOWN);
   });
 
   it("hands out values no consumer can change for the next inspection", () => {
@@ -212,6 +212,52 @@ describe("Template.bodies — values only evaluation determines are unknown", ()
       [data(), ["items"]],
       [UNKNOWN, ["name"]],
     ]);
+  });
+});
+
+describe("Template.bodies — a path ends where evaluation stops on it", () => {
+  const P_ = '{{define "p"}}{{end}}';
+
+  it.each([
+    ["a count the func refuses", "{{len}}"],
+    ["an unknown func", "{{nosuchfn}}"],
+    ["an unknown func as an operand", "{{print nosuchfn}}"],
+    ["arguments to a primary", "{{(.x) .y}}"],
+    ["reading an undeclared variable", "{{print $nope}}"],
+    ["assigning an undeclared variable", "{{$nope = .a}}"],
+    ["a template naming no define", '{{template "missing" .}}'],
+    ["an include naming no define", '{{include "missing" .}}'],
+    ["a short-circuit call whose first operand refuses", "{{and (len) .c}}"],
+  ])("%s: nothing after it on its path is reported", (_case, stop) => {
+    const template = parse(`${P_}${stop}{{include "p" .}}{{.after}}`);
+    const fromStop = body(template, null);
+    expect(fromStop.calls).toEqual([]);
+    expect(fromStop.references.map((r) => r.fields)).not.toContainEqual(["after"]);
+  });
+
+  it.each(["break", "continue"])("a %s ends its iteration's path, not the range", (stop) => {
+    const template = parse(
+      `${P_}{{range .items}}{{${stop}}}{{include "p" .x}}{{end}}{{include "p" .}}`,
+    );
+    expect(callData(template)).toEqual([data()]);
+    expect(body(template, null).references.map((r) => r.fields)).not.toContainEqual(["x"]);
+  });
+
+  it("joins only the paths that get past a construct", () => {
+    const template = parse(
+      `${P_}{{$r := .a}}{{if .c}}{{$r = .b}}{{len}}{{end}}{{include "p" $r}}` +
+        '{{if and .c (len)}}{{end}}{{include "p" .d}}',
+    );
+    expect(callData(template)).toEqual([data("a"), data("d")]);
+  });
+
+  it("ends the body where every arm refuses", () => {
+    const template = parse(`${P_}{{if .c}}{{len}}{{else}}{{len}}{{end}}{{include "p" .}}`);
+    expect(callData(template)).toEqual([]);
+  });
+
+  it("reports what a path reached before it stopped", () => {
+    expect(callData(parse(`${P_}{{include "p" .a}}{{len}}`))).toEqual([data("a")]);
   });
 });
 
@@ -243,7 +289,7 @@ describe("Template.bodies — bodies", () => {
 
   it("reports a block's call and body once, and a shadowed block's body nowhere", () => {
     const template = parse(
-      '{{block "b" .a}}{{include "p" .x}}{{end}}{{define "s"}}{{end}}{{block "s" .}}{{.dead}}{{end}}',
+      '{{define "p"}}{{end}}{{block "b" .a}}{{include "p" .x}}{{end}}{{define "s"}}{{end}}{{block "s" .}}{{print .dead}}{{end}}',
     );
     expect(body(template, null).calls.map((c) => [c.form, c.callee, c.data])).toEqual([
       ["block", expect.objectContaining({ name: "b" }), data("a")],
@@ -254,6 +300,7 @@ describe("Template.bodies — bodies", () => {
       "dead",
     ]);
     expect(template.referencedCalls().filter((c) => c.name === "include")).toHaveLength(1);
+    expect(template.referencedFunctions().has("print")).toBe(false);
   });
 
   it("passes nil to a template invoked without data", () => {
@@ -363,6 +410,11 @@ const CORPUS: readonly (readonly [string, string, readonly StaticValue[]])[] = [
   [
     "break",
     '{{$r := .y}}{{range .items}}{{if .c}}{{$r = .x}}{{break}}{{end}}{{$r = .y}}{{end}}{{include "q" $r}}',
+    [UNKNOWN],
+  ],
+  [
+    "a break in a range's else ends that range",
+    '{{range .items}}{{$r := $.a}}{{range .items}}{{else}}{{if true}}{{$r = $.b}}{{break}}{{end}}{{$r = $.a}}{{end}}{{include "q" $r}}{{end}}',
     [UNKNOWN],
   ],
   ["template without data", '{{template "q"}}{{template "p" .a}}', [literal(null), data("a")]],

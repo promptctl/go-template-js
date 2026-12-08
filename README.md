@@ -352,7 +352,7 @@ piece.references[0];
 - Data is followed through grouping, pipes, `with`, and variables. It is `unknown` where only evaluation can tell: a func's result, a `range` element, or a variable that differs between the paths reaching it, such as one an `if` may reassign.
 - A call's `callee` is `literal` only when the name is a written string literal, and then it has the name's span. Any other name is `computed`, with its value.
 - `form` says whether the call is `template`, `block`, or `include`. `include` is recognized under whatever name it is registered.
-- A call the engine refuses before evaluating its operands, such as `include` with the wrong argument count or a `template` naming no define, is not reported, and neither is any call or field inside those operands, since they never run.
+- Each body reports what some run of it can reach. A path ends where evaluation would stop on it: at a refusal (an unknown func, a call with a wrong argument count, a `template` or `include` naming no define, an undeclared variable), a `{{break}}`, or a `{{continue}}`. Nothing past that point on that path is reported, including the operands of a refused call.
 - A `span` holds indices into the body's `source`, counted as JavaScript strings count them: `source.slice(span.start, span.end)` is the text. An inherited body's `source` is the source that declared it.
 - The result is computed on every call and not kept, so cache it if you read it often. A preamble shared by many templates is not analyzed once per template ahead of time.
 

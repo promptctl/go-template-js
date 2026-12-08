@@ -5,42 +5,46 @@
  * `Template.bodies()` reports.
  *
  * [LAW:one-source-of-truth] What the tracer shares with the evaluator, it
- * reads from the evaluator: names resolve through the same frame chain
- * (scope.ts), each command is classified by the engine's own dispatch
- * (`ClassifyCommand`), and what an arm may assign is `assignedIn`
- * (walk.ts). What remains its own is the order each construct runs its
- * parts in — `if` / `with` / `range` open a construct frame around their
- * pipe, body and else, `with` and `range` give their body a frame of its
- * own with a new dot, a parenthesised pipe opens none — which the
+ * reads from where the evaluator reads it: names resolve through the same
+ * frame chain (src/scope.ts), each command is classified by the engine's
+ * own dispatch (`ClassifyCommand`), a name resolves through `lookupDefine`,
+ * and what an arm may assign is `assignedIn` (walk.ts). What remains its
+ * own is the order each construct runs its parts in, which the
  * differential tests in src/bodies.test.ts check against evaluation over
  * one corpus.
  *
- * Where the paths reaching a point disagree about a value — an `if` that
- * may assign it, a `range` body that may run any number of times, an `and`
- * argument that may never run — the value there is the join of the
- * candidates: the one value if they agree, `unknown` if not.
+ * A path through a body ends where evaluation would stop on it: at a
+ * refusal (every run that gets there fails there), a `{{break}}`, or a
+ * `{{continue}}`. Nothing past that point on the path is reported, so a
+ * body reports what some run of it can reach. Where the paths reaching a
+ * point disagree about a value — an `if` that may assign it, a `range`
+ * body that may run any number of times, an `and` operand that may never
+ * run — the value there is the join of the candidates: the one value if
+ * they agree, `unknown` if not.
  */
 
 import {
+  assertNever,
+  type CommandNode,
+  type IfNode,
+  type ListNode,
+  type Node,
+  type PipeNode,
+  type RangeNode,
+  type StringNode,
+  type WithNode,
+} from "../parser/ast.js";
+import { type Defines, defineEntries, lookupDefine, type ParseResult } from "../parser/parser.js";
+import { assignedIn } from "../parser/walk.js";
+import {
   assignVar,
+  constructFrame,
   declareVar,
   lookupVar,
   pushScope,
   rootScope,
   type Scope,
-} from "../evaluator/scope.js";
-import type {
-  CommandNode,
-  IfNode,
-  ListNode,
-  Node,
-  PipeNode,
-  RangeNode,
-  StringNode,
-  WithNode,
-} from "../parser/ast.js";
-import { type Defines, defineEntries, lookupDefine, type ParseResult } from "../parser/parser.js";
-import { assignedIn } from "../parser/walk.js";
+} from "../scope.js";
 import { literalValue, type StaticValue, UNKNOWN } from "./value.js";
 
 /**
@@ -87,9 +91,12 @@ export interface TemplateBody {
   readonly name: string | null;
   /** The source this body was parsed from, which its spans index. */
   readonly source: string;
-  /** In the order the evaluator would make them: a call nested in another's operands first. */
+  /**
+   * Every call some run of the body can make, in the order the evaluator
+   * would make them: a call nested in another's operands first.
+   */
   readonly calls: readonly TemplateCall[];
-  /** In source order. */
+  /** Every field chain some run of the body can apply, in source order. */
   readonly references: readonly FieldReference[];
 }
 
@@ -121,7 +128,7 @@ export function templateBodies(
 ): readonly TemplateBody[] {
   const trace = (name: string | null, list: ListNode, source: string): TemplateBody => {
     const tracer = new Tracer(classify, parsed.defines);
-    tracer.list(list);
+    tracer.body(list);
     return { name, source, calls: tracer.calls, references: tracer.references };
   };
   return [
@@ -136,6 +143,19 @@ const NIL: StaticValue = Object.freeze({ kind: "literal", value: null });
 
 type StaticScope = Scope<StaticValue>;
 
+/**
+ * Where a path through a body stops before its next statement, thrown as
+ * the evaluator throws its errors and signals: a refusal, which ends every
+ * run that gets there; a `{{continue}}`, which resumes its range's next
+ * iteration; a `{{break}}`, which resumes after its range in `scope`.
+ */
+class PathEnd {
+  constructor(
+    readonly kind: "refused" | "break" | "continue",
+    readonly scope: StaticScope,
+  ) {}
+}
+
 class Tracer {
   readonly calls: TemplateCall[] = [];
   readonly references: FieldReference[] = [];
@@ -147,7 +167,13 @@ class Tracer {
     private readonly defines: Defines,
   ) {}
 
-  list(list: ListNode): void {
+  // A whole body: a refusal ends it, and the parser keeps every `break`
+  // and `continue` inside a range.
+  body(list: ListNode): void {
+    this.reach(() => this.list(list));
+  }
+
+  private list(list: ListNode): void {
     for (const node of list.nodes) this.statement(node);
   }
 
@@ -155,9 +181,11 @@ class Tracer {
     switch (node.type) {
       case "Text":
       case "Comment":
-      case "Break":
-      case "Continue":
         return;
+      case "Break":
+        throw new PathEnd("break", this.scope);
+      case "Continue":
+        throw new PathEnd("continue", this.scope);
       case "Action":
         this.pipe(node.pipe);
         return;
@@ -170,15 +198,19 @@ class Tracer {
         this.conditional(node, () => this.list(node.list));
         return;
       case "With":
-        this.conditional(node, (value) => this.within(value, () => this.list(node.list)));
+        this.conditional(node, (value) =>
+          this.within(
+            (scope) => pushScope(scope, value),
+            () => this.list(node.list),
+          ),
+        );
         return;
       case "Range":
         this.range(node);
         return;
-      // Go resolves the name before evaluating the pipe, and refuses a name
-      // no define holds there, so that pipe never runs.
+      // Go resolves the name before evaluating the pipe.
       case "Template":
-        if (lookupDefine(this.defines, node.name.value) === undefined) return;
+        this.resolve(node.name.value);
         this.record("template", literalCallee(node.name), node.pipe ? this.pipe(node.pipe) : NIL);
         return;
       // A block's body is the define it registered, traced as that body.
@@ -197,47 +229,75 @@ class Tracer {
       case "Number":
       case "String":
         throw new Error(`internal: ${node.type} at statement position`);
+      default:
+        assertNever(node);
     }
   }
 
   // `if` and `with`: a construct frame around pipe, body and else, and after
   // `{{end}}` either arm may have run.
   private conditional(node: IfNode | WithNode, body: (value: StaticValue) => void): void {
-    this.within(this.dot(), () => {
+    this.within(constructFrame, () => {
       const value = this.pipe(node.pipe);
       const afterPipe = this.fork();
-      body(value);
-      const bodyEnd = this.scope;
+      const bodyEnd = this.reach(() => body(value));
       this.scope = afterPipe;
-      if (node.elseList) this.list(node.elseList);
-      this.join(bodyEnd);
+      const elseEnd = this.reach(() => {
+        if (node.elseList) this.list(node.elseList);
+      });
+      this.settle([bodyEnd, elseEnd]);
     });
   }
 
   // `range`: the pipe's decls bind to the whole value, which is what the
-  // else sees. The body may run any number of times, and stop at any
-  // `break` or `continue`, so it is traced once from a state where
-  // everything an iteration can change — its decls and every variable it
-  // assigns — is already unknown. That state holds at every iteration
-  // boundary, so after `{{end}}` it joins with the zero-iteration path.
+  // else sees. The body may run any number of times and stop anywhere, so
+  // it is traced once from a state where everything an iteration can
+  // change — its decls and every variable it assigns — is already unknown.
+  // That state describes every iteration's start and every point a body's
+  // `break` or `continue` resumes from, so the range ends in it, or after
+  // its else, or wherever a `break` in its else left off: as the
+  // evaluator's outer catch has it, that `break` ends this range.
   private range(node: RangeNode): void {
-    this.within(this.dot(), () => {
+    this.within(constructFrame, () => {
+      const depth = depthOf(this.scope);
       this.pipe(node.pipe);
       const zeroIterations = this.fork();
       for (const decl of node.pipe.decls) this.bind(decl.idents[0], node.pipe.isAssign, UNKNOWN);
-      for (const name of assignedIn([node.list])) this.bind(name, true, UNKNOWN);
+      // A name the body assigns that no frame here declares is one the
+      // body declares itself, which no iteration carries to the next.
+      for (const name of assignedIn([node.list])) assignVar(this.scope, name, UNKNOWN);
       const anyIteration = this.fork();
-      this.within(UNKNOWN, () => this.list(node.list));
+      // Wherever the body ends, the next iteration or the range's end
+      // resumes from a state `anyIteration` describes.
+      this.ending(
+        () => {
+          this.within(
+            (scope) => pushScope(scope, UNKNOWN),
+            () => this.list(node.list),
+          );
+          return undefined;
+        },
+        () => undefined,
+      );
       this.scope = zeroIterations;
-      if (node.elseList) this.list(node.elseList);
-      this.join(anyIteration);
+      const elseEnd = this.ending(
+        () => {
+          if (node.elseList) this.list(node.elseList);
+          return this.scope;
+        },
+        (end) => {
+          if (end.kind === "continue") throw end;
+          return end.kind === "break" ? frameAt(end.scope, depth) : undefined;
+        },
+      );
+      this.settle([anyIteration, elseEnd]);
     });
   }
 
   private pipe(pipe: PipeNode): StaticValue {
-    let piped: readonly StaticValue[] = [];
-    for (const cmd of pipe.cmds) piped = [this.command(cmd, piped)];
-    const [value] = piped as [StaticValue];
+    const [first, ...rest] = pipe.cmds;
+    let value = this.command(first, []);
+    for (const cmd of rest) value = this.command(cmd, [value]);
     for (const decl of pipe.decls) this.bind(decl.idents[0], pipe.isAssign, value);
     return value;
   }
@@ -245,12 +305,12 @@ class Tracer {
   // `piped` holds the previous command's value, if any: Go appends it as the
   // last operand.
   private command(cmd: CommandNode, piped: readonly StaticValue[]): StaticValue {
-    const [head, ...args] = cmd.args as [Node, ...Node[]];
+    const [head, ...args] = cmd.args;
     switch (this.classify(head, args.length + piped.length)) {
       case "primary":
         return this.operand(head);
       case "refused":
-        return UNKNOWN;
+        throw new PathEnd("refused", this.scope);
       case "eager":
         this.operands(args);
         return UNKNOWN;
@@ -262,6 +322,9 @@ class Tracer {
         // and only the last can be piped, so the name is written.
         const [name, data] = [...this.operands(args), ...piped] as [StaticValue, StaticValue];
         const written = args[0] as Node;
+        // The name resolves once the operands have run, as the evaluator's
+        // `include` resolves it; only a literal name can be resolved here.
+        if (name.kind === "literal" && typeof name.value === "string") this.resolve(name.value);
         this.record(
           "include",
           written.type === "String" ? literalCallee(written) : { kind: "computed", value: name },
@@ -280,12 +343,14 @@ class Tracer {
   // the state after is any of the states before each operand but the
   // first, or the one after the last.
   private shortCircuit(nodes: readonly Node[]): void {
-    const stops = nodes.map((node) => {
-      const before = this.fork();
-      this.operand(node);
-      return before;
+    const stops: StaticScope[] = [];
+    const end = this.reach(() => {
+      for (const node of nodes) {
+        stops.push(this.fork());
+        this.operand(node);
+      }
     });
-    for (const stop of stops.slice(1)) this.join(stop);
+    this.settle([...stops.slice(1), end]);
   }
 
   private operand(node: Node): StaticValue {
@@ -313,6 +378,7 @@ class Tracer {
       // A func named as an operand is a call with no operands; its result is
       // only known by running it.
       case "Identifier":
+        if (this.classify(node, 0) === "refused") throw new PathEnd("refused", this.scope);
         return UNKNOWN;
       case "Text":
       case "Comment":
@@ -342,8 +408,14 @@ class Tracer {
     this.calls.push({ form, callee, data });
   }
 
+  // A name no define holds is refused where it resolves, as the evaluator's
+  // `definedEntry` refuses it.
+  private resolve(name: string): void {
+    if (lookupDefine(this.defines, name) === undefined) throw new PathEnd("refused", this.scope);
+  }
+
   // ---------------------------------------------------------------------
-  // Scope: the evaluator's frame chain (scope.ts), binding static values.
+  // Scope: the shared chain (src/scope.ts), binding static values.
   // ---------------------------------------------------------------------
 
   private dot(): StaticValue {
@@ -352,32 +424,77 @@ class Tracer {
 
   // The one push, paired with its pop, so every state a join meets has the
   // same frames.
-  private within(dot: StaticValue, run: () => void): void {
-    this.scope = pushScope(this.scope, dot);
+  private within(enter: (scope: StaticScope) => StaticScope, run: () => void): void {
+    const depth = depthOf(this.scope);
+    this.scope = enter(this.scope);
     run();
-    this.scope = this.scope.parent as StaticScope;
+    this.scope = frameAt(this.scope, depth);
   }
 
-  // A name no frame declared is the evaluator's "undefined variable" error,
-  // which ends evaluation there: reading it yields nothing evaluation would
-  // see, and assigning it binds nothing.
+  // Reading or assigning a name no frame declared is the evaluator's
+  // "undefined variable" refusal.
   private lookup(name: string): StaticValue {
-    return lookupVar(this.scope, name) ?? UNKNOWN;
+    const value = lookupVar(this.scope, name);
+    if (value === undefined) throw new PathEnd("refused", this.scope);
+    return value;
   }
 
   private bind(name: string, isAssign: boolean, value: StaticValue): void {
-    if (isAssign) assignVar(this.scope, name, value);
-    else declareVar(this.scope, name, value);
+    if (!isAssign) declareVar(this.scope, name, value);
+    else if (!assignVar(this.scope, name, value)) throw new PathEnd("refused", this.scope);
   }
 
   private fork(): StaticScope {
     return copyScope(this.scope);
   }
 
-  // What may or may not have run: the state is either path's.
-  private join(other: StaticScope): void {
-    this.scope = joinScopes(this.scope, other);
+  // The state `run` ends in, or `undefined` where every run through it is
+  // refused; a `break` or `continue` goes on to its range.
+  private reach(run: () => void): StaticScope | undefined {
+    return this.ending(
+      () => {
+        run();
+        return this.scope;
+      },
+      (end) => {
+        if (end.kind !== "refused") throw end;
+        return undefined;
+      },
+    );
   }
+
+  // `run`'s end state, or what `stopped` makes of the path end it threw.
+  private ending(
+    run: () => StaticScope | undefined,
+    stopped: (end: PathEnd) => StaticScope | undefined,
+  ): StaticScope | undefined {
+    try {
+      return run();
+    } catch (e) {
+      if (!(e instanceof PathEnd)) throw e;
+      return stopped(e);
+    }
+  }
+
+  // Where paths meet, the state is the join of those that get there; with
+  // none, no run gets past this point.
+  private settle(ends: readonly (StaticScope | undefined)[]): void {
+    const [first, ...rest] = ends.filter((end) => end !== undefined);
+    if (first === undefined) throw new PathEnd("refused", this.scope);
+    this.scope = rest.reduce(joinScopes, first);
+  }
+}
+
+function depthOf(scope: StaticScope): number {
+  return scope.parent === undefined ? 0 : 1 + depthOf(scope.parent);
+}
+
+// `scope`'s chain from the frame at `depth` up: what a construct at that
+// depth resumes in, the frames inside it dropped as leaving drops them.
+function frameAt(scope: StaticScope, depth: number): StaticScope {
+  if (depthOf(scope) === depth) return scope;
+  if (scope.parent === undefined) throw new Error(`internal: no frame at depth ${depth}`);
+  return frameAt(scope.parent, depth);
 }
 
 function copyScope(scope: StaticScope): StaticScope {
@@ -401,8 +518,9 @@ function joinParents(
   b: StaticScope | undefined,
 ): StaticScope | undefined {
   if (a === undefined && b === undefined) return undefined;
-  if (a === undefined || b === undefined)
+  if (a === undefined || b === undefined) {
     throw new Error("internal: joined scopes of unequal depth");
+  }
   return joinScopes(a, b);
 }
 

@@ -575,7 +575,7 @@ class Parser {
     if (end.type === "RightDelim" || end.type === "RightParen") {
       throw this.errAt(end, `missing value for ${context}`, { expected: "command" });
     }
-    const cmds: CommandNode[] = [this.parseCommand()];
+    const cmds: [CommandNode, ...CommandNode[]] = [this.parseCommand()];
     while (this.peek().type === "Pipe") {
       this.next();
       const next = this.peek();
@@ -634,7 +634,7 @@ class Parser {
 
   private parseCommand(): CommandNode {
     const startPos = this.peek().pos;
-    const args: Node[] = [this.parsePrimary()];
+    const args: [Node, ...Node[]] = [this.parsePrimary()];
     while (canStartPrimary(this.peek().type)) {
       args.push(this.parsePrimary());
     }

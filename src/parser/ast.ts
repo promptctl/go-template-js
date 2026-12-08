@@ -131,7 +131,8 @@ export interface ChainNode extends NodeBase<"Chain"> {
 
 /** A single command in a pipeline: head + arguments. */
 export interface CommandNode extends NodeBase<"Command"> {
-  readonly args: readonly Node[];
+  // [LAW:types-are-the-program] The grammar's `primary+`: never empty.
+  readonly args: readonly [Node, ...Node[]];
 }
 
 /**
@@ -145,7 +146,8 @@ export interface CommandNode extends NodeBase<"Command"> {
 export interface PipeNode extends NodeBase<"Pipe"> {
   readonly decls: readonly VariableNode[];
   readonly isAssign: boolean;
-  readonly cmds: readonly CommandNode[];
+  // [LAW:types-are-the-program] The grammar's `command ('|' command)*`: never empty.
+  readonly cmds: readonly [CommandNode, ...CommandNode[]];
 }
 
 /** `{{ pipeline }}` — produces output from a pipeline value. */
