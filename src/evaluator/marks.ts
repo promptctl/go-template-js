@@ -76,6 +76,26 @@ export function marked(value: unknown, ...marks: unknown[]): Marked {
   return createMarked(value, marks);
 }
 
+/** The producer promises these are all successful string values across its marked changes. */
+const palettes = new WeakMap<Marked, readonly string[]>();
+export function markedStrings(
+  value: string,
+  alternatives: readonly string[],
+  ...marks: unknown[]
+): Marked {
+  const strings = [...new Set(alternatives)];
+  if (!strings.includes(value) || !strings.every((s) => typeof s === "string")) {
+    throw new TypeError("markedStrings requires a string domain containing the current value");
+  }
+  const carrier = marked(value, ...marks);
+  palettes.set(carrier, strings);
+  return carrier;
+}
+
+export function stringDomain(result: unknown): readonly string[] | undefined {
+  return result instanceof Marked ? palettes.get(result) : undefined;
+}
+
 /**
  * A func's return read apart: its value and the marks it carries (none
  * for a plain value). For JS code that builds on a marking func outside a
@@ -111,6 +131,7 @@ export function unionMarks(a: Marks, b: Marks): Marks {
  * through a declared role, keeps its `style` half.
  */
 export interface Provenance {
+  readonly strings?: readonly string[] | undefined;
   readonly text: Marks;
   readonly style: Marks;
 }
@@ -125,6 +146,7 @@ export const NO_PROVENANCE: Provenance = { text: NO_MARKS, style: NO_MARKS };
  * arrive, a lazily evaluated argument included, with no merge step.
  */
 export interface Reads extends Provenance {
+  strings?: readonly string[] | undefined;
   readonly text: Set<unknown>;
   readonly style: Set<unknown>;
 }
@@ -168,7 +190,11 @@ export function snapshotMarks(p: Provenance, arm: Marks): Set<unknown> {
 
 /** `p` inside arms whose decisions read `arm`: those marks chose the value, so they are text. */
 export function withArm(p: Provenance, arm: Marks): Provenance {
-  return { text: unionMarks(p.text, arm), style: p.style };
+  return {
+    text: unionMarks(p.text, arm),
+    style: p.style,
+    strings: arm.size ? undefined : p.strings,
+  };
 }
 
 /**

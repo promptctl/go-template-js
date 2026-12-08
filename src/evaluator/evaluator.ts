@@ -71,6 +71,7 @@ import {
   type Reads,
   readCarrier,
   snapshotMarks,
+  stringDomain,
   styleOnlyOf,
   textOnly,
   unionMarks,
@@ -379,7 +380,7 @@ export interface TemplateFunc {
  *   how the text looks, as the colour of `fg` or the URL of `link` does.
  *   Its marks, however they reached the argument, reach the result as
  *   marks that cannot change the text.
- * - `"content"` — the result's text is this argument's text, unchanged:
+ * - `"content"` — this argument influences result text only through its text:
  *   the text that `fg` or `bold` styles. Its marks keep the side they
  *   arrived on, so `bold (fg (pulse) "x")` still reports `pulse` as
  *   unable to change the text.
@@ -387,7 +388,7 @@ export interface TemplateFunc {
  * [LAW:types-are-the-program] Whether a mark can change what is printed
  * is a fact about the func, so it is declared rather than guessed: the
  * engine follows marks through calls but cannot see inside a body. A body
- * whose text does depend on a `"style"` argument, or changes the text of
+ * whose text does depend on a `"style"` argument, or derives text from the styling of
  * a `"content"` one, reports a mark that changes the text as one that
  * does not.
  */
@@ -396,10 +397,16 @@ export type ArgRole = (typeof ARG_ROLES)[number];
 const ARG_ROLES = ["style", "content"] as const;
 
 /** One declared parameter: its type, and its role when it has one. */
-export type ArgSlot = ArgType | { readonly type: ArgType; readonly role: ArgRole };
+export type ArgSlot =
+  | ArgType
+  | {
+      readonly type: ArgType;
+      readonly role: ArgRole;
+      readonly accepts?: (candidate: string) => boolean;
+    };
 
 // The role of a slot declared with none.
-type SlotRole = ArgRole | "computed";
+type SlotRole = ArgRole | "computed" | ((candidate: string) => boolean);
 
 /** The type a slot declares, with or without a role. */
 export function slotType(slot: ArgSlot): ArgType {
@@ -615,6 +622,12 @@ function parseSlot(where: string, declared: unknown, include: boolean): Slot {
       `${where}: include declares no argument roles; its name argument chooses which ` +
         `text it renders`,
     );
+  }
+  if ("accepts" in declared) {
+    if (role !== "style" || type !== "string" || typeof declared.accepts !== "function") {
+      throw new Error(`${where}.accepts requires a string style slot and a predicate`);
+    }
+    return { type, role: declared.accepts as (candidate: string) => boolean };
   }
   return { type: parseArgType(`${where}.type`, type), role: role as ArgRole };
 }
@@ -1125,6 +1138,8 @@ export class Engine<T> {
   private readonly emitted: (value: T, marks: Marks, styleOnly: Marks) => T;
   private readonly decided: (marks: Marks) => void;
 
+  private readonly printf: TemplateFunc | undefined;
+
   constructor(config: EngineConfig<T>) {
     this.fromString = config.fromString;
     // `toString` collides with `Object.prototype.toString`, so a plain
@@ -1176,10 +1191,12 @@ export class Engine<T> {
     // here, on the merged map — after overrides, so a consumer cannot
     // shadow a built-in with a malformed declaration. The gate then
     // derives counts from these declarations without re-checking them.
+    const builtins = defaultBuiltins(this.toString, this.isT, this.truthy);
+    this.printf = builtins.printf;
     this.funcs = parseRegistrations(
       bindTruth(
         {
-          ...defaultBuiltins(this.toString, this.isT, this.truthy),
+          ...builtins,
           ...(config.funcs ?? {}),
         },
         this.truthy,
@@ -1641,6 +1658,7 @@ export class Engine<T> {
       }
     } finally {
       addProvenance(reads, inputs);
+      reads.strings = inputs.strings;
     }
 
     // Apply variable declarations / assignments after the pipe is
@@ -1731,23 +1749,40 @@ export class Engine<T> {
     // [LAW:dataflow-not-control-flow] Every argument reads through the
     // view its slot's role selects; `"computed"`'s view is today's single
     // set.
-    const views: Record<SlotRole, Reads> = {
-      computed: asText(reads),
-      style: asStyle(reads),
-      content: reads,
+    const views = { computed: asText(reads), style: asStyle(reads), content: reads };
+    let substitutions: readonly string[] | undefined;
+    const consume = (i: number, input: Provenance) => {
+      const slot = role(i);
+      if (fn === this.printf && i === 1) substitutions = input.strings;
+      if (typeof slot !== "function") {
+        addProvenance(views[slot], input);
+      } else if (input.strings?.every(slot)) {
+        addProvenance(views.style, input);
+      } else {
+        addProvenance(views.computed, input);
+        const marks = allMarks(input);
+        if (marks.size) ctx.decided(marks);
+      }
     };
-    const into = (i: number): Reads => views[role(i)];
-    if (piped.kind === "value") addProvenance(into(argNodes.length), piped.provenance);
-    // [LAW:dataflow-not-control-flow] One dispatch path. Lazy funcs
-    // receive thunks (so they can short-circuit), eager funcs receive
-    // values — that's the only difference, and it's encoded in the
-    // shape of `args`, not in whether the gate runs. Lazy funcs declare
-    // permissive slots (e.g. `"truthy"`) so the validation is a no-op
-    // against thunks.
+    if (piped.kind === "value") consume(argNodes.length, piped.provenance);
     const lazy = isLazy(fn);
     const args: unknown[] = argNodes.map((n, i) => {
-      const r = into(i);
-      return lazy ? () => this.evalPrimary(n, scope, ctx, r) : this.evalPrimary(n, scope, ctx, r);
+      const slot = role(i);
+      if (typeof slot !== "function" && !(fn === this.printf && i === 1)) {
+        const target = views[slot];
+        return lazy
+          ? () => this.evalPrimary(n, scope, ctx, target)
+          : this.evalPrimary(n, scope, ctx, target);
+      }
+      const evaluate = () => {
+        const input = newReads();
+        try {
+          return this.evalPrimary(n, scope, ctx, input);
+        } finally {
+          consume(i, input);
+        }
+      };
+      return lazy ? evaluate : evaluate();
     });
     // [LAW:dataflow-not-control-flow] The discriminator drives whether
     // the pipe value is appended; `undefined` flows through as a real
@@ -1756,7 +1791,20 @@ export class Engine<T> {
       const v = piped.value;
       args.push(lazy ? () => v : v);
     }
-    return this.invoke(name, callee, args, pos, ctx, reads);
+    const result = this.invoke(name, callee, args, pos, ctx, reads);
+    if (
+      fn === this.printf &&
+      substitutions &&
+      args.length === 2 &&
+      argNodes[0]?.type === "String"
+    ) {
+      const parts = argNodes[0].value.split("%");
+      if (parts.length === 2 && parts[1]?.startsWith("s")) {
+        const suffix = parts[1].slice(1);
+        reads.strings = substitutions.map((value) => parts[0] + value + suffix);
+      }
+    }
+    return result;
   }
 
   // [LAW:single-enforcer] Every call of a registered function — a command
@@ -1796,12 +1844,11 @@ export class Engine<T> {
       // The call's own marks join its result's text — the text side of
       // whichever view the enclosing argument's role chose, so a call in a
       // `"style"` argument still reaches the outer result as style.
-      result = readCarrier(
-        isInclude(fn)
-          ? this.include(name, args[0] as string, args[1], pos, ctx, reads)
-          : (fn.fn as (...a: unknown[]) => unknown)(...args),
-        reads.text,
-      );
+      const carrier = isInclude(fn)
+        ? this.include(name, args[0] as string, args[1], pos, ctx, reads)
+        : (fn.fn as (...a: unknown[]) => unknown)(...args);
+      reads.strings = reads.text.size || reads.style.size ? undefined : stringDomain(carrier);
+      result = readCarrier(carrier, reads.text);
     } catch (thrown) {
       // A func whose failure depends on a marked value throws
       // `marked(error, …)`: the error may clear when the mark changes, and
@@ -1933,6 +1980,7 @@ export class Engine<T> {
     const [head, ...tail] = idents;
     const binding = lookupVar(scope, head);
     if (binding === undefined) throw undefinedVariable(head, pos, ctx);
+    reads.strings = binding.provenance.strings;
     addProvenance(reads, binding.provenance);
     return tail.length === 0
       ? binding.value
@@ -1940,6 +1988,7 @@ export class Engine<T> {
   }
 
   private readDot(scope: Scope, reads: Reads): unknown {
+    reads.strings = scope.dot.provenance.strings;
     addProvenance(reads, scope.dot.provenance);
     return scope.dot.value;
   }

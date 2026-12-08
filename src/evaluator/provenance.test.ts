@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { include, marked, unmarked } from "../index.js";
+import { include, marked, markedStrings, unmarked } from "../index.js";
 import { sprigConversions } from "../sprig/conversions/index.js";
 import { sprigDefaults } from "../sprig/defaults/index.js";
 import { sprigDicts } from "../sprig/dicts/index.js";
@@ -716,5 +716,77 @@ describe("a call's argument count is refused before any argument runs", () => {
     );
     expect(data).toEqual({});
     expect(decided).toEqual([[]]);
+  });
+});
+
+describe("partial style sinks", () => {
+  function host() {
+    let number = 250;
+    let calls = 0;
+    const wakes: unknown[] = [];
+    const accepts = (s: string) => /^(bold )?(red|blue|color\(250\))$/.test(s);
+    const engine = createEngine<string>({
+      fromString: (s) => s,
+      funcs: {
+        palette: {
+          fn: () => markedStrings("red", ["red", "blue"], STEPPED),
+          argTypes: [],
+          arity: { kind: "exact" },
+        },
+        number: { fn: () => marked(number, TWEEN), argTypes: [], arity: { kind: "exact" } },
+        opaque: {
+          fn: (s: string) => {
+            calls++;
+            return s;
+          },
+          argTypes: ["string"],
+          arity: { kind: "exact" },
+        },
+        paint: {
+          fn: (s: string) => {
+            if (!accepts(s)) throw new Error("invalid paint");
+            return "x";
+          },
+          argTypes: [{ type: "string", role: "style", accepts }],
+          arity: { kind: "exact" },
+        },
+      },
+      emitted: (s, marks, styleOnly) => {
+        for (const m of marks) if (!styleOnly.has(m)) wakes.push(m);
+        return s;
+      },
+      decided: (marks) => wakes.push(...marks),
+    });
+    return {
+      run: (src: string) => engine.parse(src).evaluate({}),
+      wakes,
+      advance: () => {
+        number = 256;
+      },
+      calls: () => calls,
+    };
+  }
+  it.each([
+    "{{ paint (palette) }}",
+    '{{ $c := palette }}{{ paint (printf "bold %s" $c) }}',
+    '{{ define "show" }}{{ . | paint }}{{ end }}{{ template "show" (palette) }}',
+  ])("keeps the accepted domain on the cells: %s", (src) => {
+    const h = host();
+    expect(h.run(src)).toEqual(["x"]);
+    expect(h.wakes).toEqual([]);
+  });
+  it("reports a numeric dependency on the successful frame before parse failure", () => {
+    const h = host();
+    const src = '{{ paint (printf "color(%.0f)" (number)) }}';
+    expect(h.run(src)).toEqual(["x"]);
+    expect(h.wakes).toContain(TWEEN);
+    h.advance();
+    expect(() => h.run(src)).toThrow("invalid paint");
+  });
+  it("discards a proof after an unknown transformation without replaying it", () => {
+    const h = host();
+    expect(h.run("{{ paint (opaque (palette)) }}")).toEqual(["x"]);
+    expect(h.calls()).toBe(1);
+    expect(h.wakes).toContain(STEPPED);
   });
 });

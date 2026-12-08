@@ -184,7 +184,17 @@ createEngine<Frag>({
 });
 ```
 
-A bare `ArgType` slot is one the result's text may be computed from. A slot with `role: "style"` is one the result's text never depends on: a colour, an attribute, a link's URL. A slot with `role: "content"` is one whose text is the result's text, unchanged: the text `fg` or `bold` styles. An argument takes its slot's role exactly as it takes its slot's type, so a `"variadic"` func's repeating slot and an `"alternating"` func's cycle declare a role once for every argument they cover. `include` declares no roles, and `createEngine` refuses one there or an unknown role.
+A bare `ArgType` slot is one the result's text may be computed from. A slot with `role: "style"` is one the result's text never depends on: a colour, an attribute, a link's URL. A slot with `role: "content"` is one whose styling cannot affect the result text, even when the function transforms the argument’s text. An argument takes its slot's role exactly as it takes its slot's type, so a `"variadic"` func's repeating slot and an `"alternating"` func's cycle declare a role once for every argument they cover. `include` declares no roles, and `createEngine` refuses one there or an unknown role.
+
+For a partial string style slot, declare `{ type: "string", role: "style", accepts }`.
+Supply a pure, total predicate that returns true only for strings the sink always accepts.
+A producer can return `markedStrings(current, alternatives, ...marks)` when the alternatives
+cover all its values as those marks change. Whole bindings and template dot preserve this
+domain. The builtin `printf` also preserves it for one string substituted into a literal
+format containing exactly one percent sign and a plain `%s`. Other computations discard
+the proof. If the domain is unknown or any alternative might fail, the evaluation reports
+the argument marks to `decided` immediately, including when the current call succeeds.
+The sink still validates its actual input normally.
 
 A mark lands in `styleOnly` only if every path it took to the emitted value keeps the text: it entered through a `"style"` argument, and from there the value went on whole, through `"content"` arguments, a variable or dot read whole, a parenthesized pipe, or the dot a `template` or `block` pushes. So `{{ fg (pulse) "x" }}`, `{{ bold (fg (pulse) "x") }}`, `{{ "x" | fg (pulse) }}` and `{{ $s := fg (pulse) "x" }}{{ $s }}` report `pulse` in `styleOnly`. Any other path may change the text, and reports the mark outside it: an argument of any func in a slot with no role (`eq`, `printf`, `len`, `default`), a field of the value (`(fg (pulse) "x").color` prints the colour), an `if`/`with`/`range` decision and everything inside its arms, and a variable bound from the mark itself (`{{ $c := pulse }}{{ $c }}`). A mark that reaches the value both ways is a text mark. `marks` is the same set whatever is declared, and `decided` always receives every mark, so a hook that ignores `styleOnly` misses nothing; with no roles declared, `styleOnly` is always empty. As with `writes`, the declaration is the func's promise: a `"style"` argument the result's text does depend on reports a text change as a style change.
 

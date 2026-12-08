@@ -59,7 +59,7 @@ export {
   type TemplateFunc,
 } from "./evaluator/evaluator.js";
 export { include } from "./evaluator/include.js";
-export { type Marked, marked, unmarked } from "./evaluator/marks.js";
+export { type Marked, marked, markedStrings, unmarked } from "./evaluator/marks.js";
 export { Defines } from "./parser/parser.js";
 export { sprigConversions } from "./sprig/conversions/index.js";
 export { sprigDatetime } from "./sprig/datetime/index.js";
