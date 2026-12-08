@@ -196,6 +196,15 @@ describe("provenance: every emission that depends on a marked value carries the 
     expect(last?.marks).toEqual([mark]);
   });
 
+  // A block's body runs in a scope of its own, so an `=` there is never one
+  // of the enclosing body's variables.
+  it("a variable only a block's body assigns does not hang on the arm around the block", () => {
+    const { out } = run(
+      `{{ $y := "a" }}{{ if eq (${STEP}) "no" }}{{ block "b" . }}{{ $y := 1 }}{{ $y = 2 }}{{ end }}{{ end }}{{ $y }}`,
+    );
+    expect(out.at(-1)).toEqual({ text: "a", marks: [] });
+  });
+
   it("the marks of an arm reach every emission inside it, Text included", () => {
     const { out } = run("{{ if gt (loop 2 0) 0.0 }}x{{ else }}y{{ end }}still");
     expect(out.map((f) => [f.text, f.marks])).toEqual([

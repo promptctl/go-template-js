@@ -126,18 +126,11 @@ export function collectReferencedCalls(parsed: ParseResult): readonly Referenced
   return calls;
 }
 
-// [LAW:single-enforcer] The one walk over what this parse declared: the entry
-// body and each of its own `{{ define }}` bodies, in preorder. A `{{block}}`
-// is visited with its pipe but not its body — a registered block body is
-// walked as its own define, and one a define shadows never runs — so no body
-// is described twice.
+// The one walk over what this parse declared: the entry body and each of its
+// own `{{ define }}` bodies, in preorder. `walk` enters a `{{block}}`'s pipe
+// and not its body, which is walked as the define the block registered, so no
+// body is described twice.
 function walkOwnBodies(parsed: ParseResult, visit: (node: Node) => void): void {
-  const step = (node: Node): boolean => {
-    visit(node);
-    if (node.type !== "Block") return true;
-    walk(node.pipe, step);
-    return false;
-  };
-  walk(parsed.root, step);
-  for (const entry of parsed.ownDefines.values()) walk(entry.list, step);
+  walk(parsed.root, visit);
+  for (const entry of parsed.ownDefines.values()) walk(entry.list, visit);
 }

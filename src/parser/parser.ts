@@ -131,8 +131,8 @@ export class Defines {
    * consumer reads after `evaluateDefine` reports a name as not defined.
    */
   names(): string[] {
-    return defineEntries(this)
-      .map(([name]) => name)
+    return readLinks(this)
+      .flatMap((own) => [...own.keys()])
       .sort();
   }
 }

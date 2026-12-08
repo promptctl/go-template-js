@@ -4,14 +4,16 @@
  * passes, and every field reference with the value it is applied to — what
  * `Template.bodies()` reports.
  *
- * [LAW:one-source-of-truth] The scoping rules here are the evaluator's
- * (evaluator.ts, scope.ts) read statically: `:=` declares in the current
- * frame, `=` assigns the nearest frame that declared the name, `if` / `with`
- * / `range` open a construct frame around their pipe, body and else, `with`
- * and `range` give their body a frame of its own with a new dot, and a
- * parenthesised pipe opens none. The differential tests in
- * src/bodies.test.ts run both over one corpus, so the two cannot drift
- * unseen.
+ * [LAW:one-source-of-truth] What the tracer shares with the evaluator, it
+ * reads from the evaluator: names resolve through the same frame chain
+ * (scope.ts), each command is classified by the engine's own dispatch
+ * (`ClassifyCommand`), and what an arm may assign is `assignedIn`
+ * (walk.ts). What remains its own is the order each construct runs its
+ * parts in — `if` / `with` / `range` open a construct frame around their
+ * pipe, body and else, `with` and `range` give their body a frame of its
+ * own with a new dot, a parenthesised pipe opens none — which the
+ * differential tests in src/bodies.test.ts check against evaluation over
+ * one corpus.
  *
  * Where the paths reaching a point disagree about a value — an `if` that
  * may assign it, a `range` body that may run any number of times, an `and`
@@ -19,6 +21,14 @@
  * candidates: the one value if they agree, `unknown` if not.
  */
 
+import {
+  assignVar,
+  declareVar,
+  lookupVar,
+  pushScope,
+  rootScope,
+  type Scope,
+} from "../evaluator/scope.js";
 import type {
   CommandNode,
   IfNode,
@@ -29,8 +39,8 @@ import type {
   StringNode,
   WithNode,
 } from "../parser/ast.js";
-import { defineEntries, type ParseResult } from "../parser/parser.js";
-import { walk } from "../parser/walk.js";
+import { type Defines, defineEntries, lookupDefine, type ParseResult } from "../parser/parser.js";
+import { assignedIn } from "../parser/walk.js";
 import { literalValue, type StaticValue, UNKNOWN } from "./value.js";
 
 /**
@@ -84,17 +94,21 @@ export interface TemplateBody {
 }
 
 /**
- * How the engine treats a call of `name` with `operandCount` operands (its
- * written arguments plus a piped value):
+ * What a command does, as the engine decides it from the command's head and
+ * its operand count (its written arguments plus a piped value) before
+ * evaluating any operand:
  *
- * - `include`: renders a named body; the operands are evaluated first.
- * - `eager`: an admitted call whose operands are evaluated first.
- * - `lazy`: an admitted call whose operands may never be evaluated (`and`, `or`).
- * - `refused`: no such func, or a count it does not accept — Go refuses it
- *   before evaluating any operand.
+ * - `primary`: a head that is not a func, given no operands, is its value.
+ * - `refused`: an unknown func, a count it does not accept, or a primary
+ *   given operands — Go refuses it before evaluating any operand.
+ * - `eager`: an admitted call whose operands are all evaluated first.
+ * - `lazy`: an admitted call that evaluates its operands in order, each only
+ *   if the ones before let it go on (`and`, `or`).
+ * - `include`: an admitted call that renders the define its first operand
+ *   names, with its second as data.
  */
-export type CallClass = "include" | "eager" | "lazy" | "refused";
-export type ClassifyCall = (name: string, operandCount: number) => CallClass;
+export type CallClass = "primary" | "refused" | "eager" | "lazy" | "include";
+export type ClassifyCommand = (head: Node, operandCount: number) => CallClass;
 
 /**
  * Every body the parse can render, each traced with its own data as the
@@ -103,44 +117,35 @@ export type ClassifyCall = (name: string, operandCount: number) => CallClass;
  */
 export function templateBodies(
   parsed: ParseResult,
-  classify: ClassifyCall,
+  classify: ClassifyCommand,
 ): readonly TemplateBody[] {
+  const trace = (name: string | null, list: ListNode, source: string): TemplateBody => {
+    const tracer = new Tracer(classify, parsed.defines);
+    tracer.list(list);
+    return { name, source, calls: tracer.calls, references: tracer.references };
+  };
   return [
-    traceBody(null, parsed.root, parsed.source, classify),
-    ...defineEntries(parsed.defines).map(([name, entry]) =>
-      traceBody(name, entry.list, entry.source, classify),
-    ),
+    trace(null, parsed.root, parsed.source),
+    ...defineEntries(parsed.defines).map(([name, entry]) => trace(name, entry.list, entry.source)),
   ];
 }
 
-function traceBody(
-  name: string | null,
-  list: ListNode,
-  source: string,
-  classify: ClassifyCall,
-): TemplateBody {
-  const tracer = new Tracer(classify);
-  tracer.list(list);
-  return { name, source, calls: tracer.calls, references: tracer.references };
-}
+// Shared by every trace, so frozen: no consumer can change another's value.
+const DATA: StaticValue = Object.freeze({ kind: "data", path: Object.freeze([]) });
+const NIL: StaticValue = Object.freeze({ kind: "literal", value: null });
 
-/** A scope frame: its dot and the variables declared in it. */
-interface Frame {
-  readonly dot: StaticValue;
-  readonly vars: Map<string, StaticValue>;
-}
-
-const DATA: StaticValue = { kind: "data", path: [] };
-const NIL: StaticValue = { kind: "literal", value: null };
+type StaticScope = Scope<StaticValue>;
 
 class Tracer {
   readonly calls: TemplateCall[] = [];
   readonly references: FieldReference[] = [];
-  // Innermost frame last. A body starts as the evaluator's `rootScope`:
-  // `.` and `$` are both the data.
-  private frames: Frame[] = [{ dot: DATA, vars: new Map([["$", DATA]]) }];
+  // A body starts as the evaluator's does: `.` and `$` are both the data.
+  private scope: StaticScope = rootScope(DATA);
 
-  constructor(private readonly classify: ClassifyCall) {}
+  constructor(
+    private readonly classify: ClassifyCommand,
+    private readonly defines: Defines,
+  ) {}
 
   list(list: ListNode): void {
     for (const node of list.nodes) this.statement(node);
@@ -159,18 +164,24 @@ class Tracer {
       case "List":
         this.list(node);
         return;
+      // `if` runs its body in the construct's frame; `with` gives its body a
+      // frame of its own whose dot is the pipe's value.
       case "If":
+        this.conditional(node, () => this.list(node.list));
+        return;
       case "With":
-        this.conditional(node);
+        this.conditional(node, (value) => this.within(value, () => this.list(node.list)));
         return;
       case "Range":
         this.range(node);
         return;
+      // Go resolves the name before evaluating the pipe, and refuses a name
+      // no define holds there, so that pipe never runs.
       case "Template":
+        if (lookupDefine(this.defines, node.name.value) === undefined) return;
         this.record("template", literalCallee(node.name), node.pipe ? this.pipe(node.pipe) : NIL);
         return;
-      // A block's body is its own named body (or, shadowed by a define of
-      // its name, never runs), so it is traced there, not here.
+      // A block's body is the define it registered, traced as that body.
       case "Block":
         this.record("block", literalCallee(node.name), this.pipe(node.pipe));
         return;
@@ -189,21 +200,18 @@ class Tracer {
     }
   }
 
-  // `if` and `with`: a construct frame around pipe, body and else; the body
-  // runs in a frame whose dot is `with`'s value (`if` keeps the dot), and
-  // after `{{end}}` either arm may have run.
-  private conditional(node: IfNode | WithNode): void {
-    this.push(this.dot());
-    const value = this.pipe(node.pipe);
-    const afterPipe = this.fork();
-    this.push(node.type === "With" ? value : this.dot());
-    this.list(node.list);
-    this.pop();
-    const bodyEnd = this.frames;
-    this.frames = afterPipe;
-    if (node.elseList) this.list(node.elseList);
-    this.join(bodyEnd);
-    this.pop();
+  // `if` and `with`: a construct frame around pipe, body and else, and after
+  // `{{end}}` either arm may have run.
+  private conditional(node: IfNode | WithNode, body: (value: StaticValue) => void): void {
+    this.within(this.dot(), () => {
+      const value = this.pipe(node.pipe);
+      const afterPipe = this.fork();
+      body(value);
+      const bodyEnd = this.scope;
+      this.scope = afterPipe;
+      if (node.elseList) this.list(node.elseList);
+      this.join(bodyEnd);
+    });
   }
 
   // `range`: the pipe's decls bind to the whole value, which is what the
@@ -213,18 +221,17 @@ class Tracer {
   // assigns — is already unknown. That state holds at every iteration
   // boundary, so after `{{end}}` it joins with the zero-iteration path.
   private range(node: RangeNode): void {
-    this.push(this.dot());
-    this.pipe(node.pipe);
-    const zeroIterations = this.fork();
-    for (const decl of node.pipe.decls) this.bind(decl.idents[0], node.pipe.isAssign, UNKNOWN);
-    for (const name of assignedIn(node.list)) this.bind(name, true, UNKNOWN);
-    const anyIteration = this.fork();
-    this.push(UNKNOWN);
-    this.list(node.list);
-    this.frames = zeroIterations;
-    if (node.elseList) this.list(node.elseList);
-    this.join(anyIteration);
-    this.pop();
+    this.within(this.dot(), () => {
+      this.pipe(node.pipe);
+      const zeroIterations = this.fork();
+      for (const decl of node.pipe.decls) this.bind(decl.idents[0], node.pipe.isAssign, UNKNOWN);
+      for (const name of assignedIn([node.list])) this.bind(name, true, UNKNOWN);
+      const anyIteration = this.fork();
+      this.within(UNKNOWN, () => this.list(node.list));
+      this.scope = zeroIterations;
+      if (node.elseList) this.list(node.elseList);
+      this.join(anyIteration);
+    });
   }
 
   private pipe(pipe: PipeNode): StaticValue {
@@ -239,27 +246,25 @@ class Tracer {
   // last operand.
   private command(cmd: CommandNode, piped: readonly StaticValue[]): StaticValue {
     const [head, ...args] = cmd.args as [Node, ...Node[]];
-    const operandCount = args.length + piped.length;
-    // Go's notAFunction: a primary given operands refuses before evaluating any.
-    if (head.type !== "Identifier") {
-      if (operandCount === 0) return this.operand(head);
-      this.maybe(() => this.operands(cmd.args));
-      return UNKNOWN;
-    }
-    switch (this.classify(head.ident, operandCount)) {
+    switch (this.classify(head, args.length + piped.length)) {
+      case "primary":
+        return this.operand(head);
       case "refused":
-      case "lazy":
-        this.maybe(() => this.operands(args));
         return UNKNOWN;
       case "eager":
         this.operands(args);
         return UNKNOWN;
+      case "lazy":
+        this.shortCircuit(args);
+        return UNKNOWN;
       case "include": {
+        // Admission holds include to two operands, the name and the data,
+        // and only the last can be piped, so the name is written.
         const [name, data] = [...this.operands(args), ...piped] as [StaticValue, StaticValue];
-        const written = args[0];
+        const written = args[0] as Node;
         this.record(
           "include",
-          written?.type === "String" ? literalCallee(written) : { kind: "computed", value: name },
+          written.type === "String" ? literalCallee(written) : { kind: "computed", value: name },
           data,
         );
         return UNKNOWN;
@@ -269,6 +274,18 @@ class Tracer {
 
   private operands(nodes: readonly Node[]): StaticValue[] {
     return nodes.map((node) => this.operand(node));
+  }
+
+  // Each operand runs only if every one before it let the call go on, so
+  // the state after is any of the states before each operand but the
+  // first, or the one after the last.
+  private shortCircuit(nodes: readonly Node[]): void {
+    const stops = nodes.map((node) => {
+      const before = this.fork();
+      this.operand(node);
+      return before;
+    });
+    for (const stop of stops.slice(1)) this.join(stop);
   }
 
   private operand(node: Node): StaticValue {
@@ -326,65 +343,67 @@ class Tracer {
   }
 
   // ---------------------------------------------------------------------
-  // Scope frames.
+  // Scope: the evaluator's frame chain (scope.ts), binding static values.
   // ---------------------------------------------------------------------
 
   private dot(): StaticValue {
-    return (this.frames.at(-1) as Frame).dot;
+    return this.scope.dot;
   }
 
-  private push(dot: StaticValue): void {
-    this.frames.push({ dot, vars: new Map() });
-  }
-
-  private pop(): void {
-    this.frames.pop();
-  }
-
-  private lookup(name: string): StaticValue {
-    return this.declaring(name)?.vars.get(name) ?? UNKNOWN;
-  }
-
-  // The nearest frame that declared `name`, as the evaluator's `findFrame` walks.
-  private declaring(name: string): Frame | undefined {
-    for (let i = this.frames.length - 1; i >= 0; i--) {
-      const frame = this.frames[i] as Frame;
-      if (frame.vars.has(name)) return frame;
-    }
-    return undefined;
-  }
-
-  // `:=` declares in the innermost frame; `=` assigns the nearest frame that
-  // declared the name. A name no frame declared is the evaluator's
-  // "undefined variable" error, so nothing is bound.
-  private bind(name: string, isAssign: boolean, value: StaticValue): void {
-    const frame = isAssign ? this.declaring(name) : (this.frames.at(-1) as Frame);
-    frame?.vars.set(name, value);
-  }
-
-  private fork(): Frame[] {
-    return this.frames.map((f) => ({ dot: f.dot, vars: new Map(f.vars) }));
-  }
-
-  // What may or may not run: trace it, then join with the state it started from.
-  private maybe(run: () => void): void {
-    const before = this.fork();
+  // The one push, paired with its pop, so every state a join meets has the
+  // same frames.
+  private within(dot: StaticValue, run: () => void): void {
+    this.scope = pushScope(this.scope, dot);
     run();
-    this.join(before);
+    this.scope = this.scope.parent as StaticScope;
   }
 
-  // Both states have the same frames: every construct pops what it pushed
-  // before a join.
-  private join(other: readonly Frame[]): void {
-    this.frames = this.frames.map((frame, i) => {
-      const that = other[i] as Frame;
-      const vars = new Map<string, StaticValue>();
-      for (const name of new Set([...frame.vars.keys(), ...that.vars.keys()])) {
-        vars.set(name, joinValues(frame.vars.get(name), that.vars.get(name)));
-      }
-      return { dot: joinValues(frame.dot, that.dot), vars };
-    });
+  // A name no frame declared is the evaluator's "undefined variable" error,
+  // which ends evaluation there: reading it yields nothing evaluation would
+  // see, and assigning it binds nothing.
+  private lookup(name: string): StaticValue {
+    return lookupVar(this.scope, name) ?? UNKNOWN;
   }
+
+  private bind(name: string, isAssign: boolean, value: StaticValue): void {
+    if (isAssign) assignVar(this.scope, name, value);
+    else declareVar(this.scope, name, value);
+  }
+
+  private fork(): StaticScope {
+    return copyScope(this.scope);
+  }
+
+  // What may or may not have run: the state is either path's.
+  private join(other: StaticScope): void {
+    this.scope = joinScopes(this.scope, other);
+  }
+}
+
+function copyScope(scope: StaticScope): StaticScope {
+  return {
+    dot: scope.dot,
+    parent: scope.parent && copyScope(scope.parent),
+    vars: new Map(scope.vars),
+  };
+}
+
+function joinScopes(a: StaticScope, b: StaticScope): StaticScope {
+  const vars = new Map<string, StaticValue>();
+  for (const name of new Set([...a.vars.keys(), ...b.vars.keys()])) {
+    vars.set(name, joinValues(a.vars.get(name), b.vars.get(name)));
+  }
+  return { dot: joinValues(a.dot, b.dot), parent: joinParents(a.parent, b.parent), vars };
+}
+
+function joinParents(
+  a: StaticScope | undefined,
+  b: StaticScope | undefined,
+): StaticScope | undefined {
+  if (a === undefined && b === undefined) return undefined;
+  if (a === undefined || b === undefined)
+    throw new Error("internal: joined scopes of unequal depth");
+  return joinScopes(a, b);
 }
 
 // One value where both agree; `unknown` where they differ — including a
@@ -401,8 +420,9 @@ function sameValue(a: StaticValue, b: StaticValue): boolean {
         a.path.length === b.path.length &&
         a.path.every((field, i) => field === b.path[i])
       );
+    // `Object.is`, as evaluation tells values apart: `-0` prints apart from `0`.
     case "literal":
-      return b.kind === "literal" && a.value === b.value;
+      return b.kind === "literal" && Object.is(a.value, b.value);
     case "unknown":
       return b.kind === "unknown";
   }
@@ -411,20 +431,4 @@ function sameValue(a: StaticValue, b: StaticValue): boolean {
 function literalCallee(name: StringNode): TemplateCallee {
   const start = name.pos.offset;
   return { kind: "literal", name: name.value, span: { start, end: start + name.raw.length } };
-}
-
-// Every variable an `=` in `list` assigns, including in its nested
-// constructs and parenthesised pipes. A block's body is a body of its own.
-function assignedIn(list: ListNode): ReadonlySet<string> {
-  const names = new Set<string>();
-  const step = (node: Node): boolean => {
-    if (node.type === "Pipe" && node.isAssign) {
-      for (const decl of node.decls) names.add(decl.idents[0]);
-    }
-    if (node.type !== "Block") return true;
-    walk(node.pipe, step);
-    return false;
-  };
-  walk(list, step);
-  return names;
 }

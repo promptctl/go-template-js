@@ -11,6 +11,7 @@ import type {
   WithNode,
 } from "./ast.js";
 import { NO_TRIM } from "./ast.js";
+import { parse } from "./parser.js";
 import { pos } from "./pos.js";
 import { stringify } from "./stringify.js";
 
@@ -280,5 +281,10 @@ describe("stringify", () => {
       ],
     };
     expect(stringify(root)).toBe("Hello, {{ .name }}!");
+  });
+
+  it("prints a template or block name as written, so it re-parses to the same name node", () => {
+    const source = '{{ template "f\\x6fo" . }}{{ block `b` . }}x{{ end }}';
+    expect(stringify(parse(source).root)).toBe(source);
   });
 });

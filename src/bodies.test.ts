@@ -126,11 +126,30 @@ describe("Template.bodies — what reaches an include", () => {
     expect(callData(template)).toEqual([data("a")]);
   });
 
-  it("reports no call the engine refuses before evaluating its operands", () => {
+  it("reports no call the engine refuses before evaluating its operands, nor any inside them", () => {
     const unregistered = createEngine<string>({ fromString: (s) => s });
     expect(unregistered.parse('{{include "part" .}}').bodies()[0]?.calls).toEqual([]);
-    const template = parse('{{include "part"}}{{include "part" . .}}{{. | include "part" .}}');
+    const template = parse(
+      `${PART}{{include "part"}}{{include "part" . .}}{{. | include "part" .}}` +
+        '{{include "part" (include "part" .) .}}{{(.x) (include "part" .y)}}' +
+        '{{template "missing" (include "part" .)}}',
+    );
     expect(body(template, null).calls).toEqual([]);
+  });
+
+  it("refuses to register include with any count but its two operands", () => {
+    expect(() =>
+      createEngine<string>({
+        fromString: (s) => s,
+        funcs: { inc: { ...include, arity: { kind: "variadic" } } },
+      }),
+    ).toThrow(/inc: include takes exactly two arguments/);
+    expect(() =>
+      createEngine<string>({
+        fromString: (s) => s,
+        funcs: { inc: { ...include, argTypes: ["string"] } },
+      }),
+    ).toThrow(/inc: include takes exactly two arguments/);
   });
 });
 
@@ -168,10 +187,23 @@ describe("Template.bodies — values only evaluation determines are unknown", ()
       "an assignment in a short-circuit argument",
       '{{$r := .a}}{{if and .c ($r = .b)}}{{end}}{{include "p" $r}}',
     ],
+    [
+      "an assignment a later short-circuit may undo",
+      '{{$r := .a}}{{if and .c ($r = .x) .d ($r = .a)}}{{end}}{{include "p" $r}}',
+    ],
     ["a function's result", '{{include "p" (print .)}}'],
     ["a field of a function's result", '{{include "p" (print .).x}}'],
+    ["zero or negative zero", '{{$v := 0}}{{if .c}}{{$v = -0.0}}{{end}}{{include "p" $v}}'],
   ])("%s", (_case, source) => {
     expect(callData(parse(source)).at(-1)).toEqual(UNKNOWN);
+  });
+
+  it("hands out values no consumer can change for the next inspection", () => {
+    const template = parse('{{define "p"}}{{end}}{{include "p" .}}{{template "p"}}');
+    const [root, nil] = callData(template) as [StaticValue, StaticValue];
+    expect(() => (root as unknown as { path: string[] }).path.push("x")).toThrow(TypeError);
+    expect(() => Object.assign(nil, { value: 1 })).toThrow(TypeError);
+    expect(callData(template)).toEqual([data(), literal(null)]);
   });
 
   it("keeps a reference's fields when its receiver is unknown", () => {
@@ -269,49 +301,79 @@ describe("Template.bodies — inspection is read-only", () => {
 const P = '{{define "p"}}{{probe "enter:p" $}}{{probe "r:p" .x}}{{include "q" .y}}{{end}}';
 const Q = '{{define "q"}}{{probe "enter:q" $}}{{end}}';
 
-const CORPUS: readonly [string, string][] = [
-  ["direct", '{{include "p" .}}'],
-  ["piped", '{{(.) | include "p"}}'],
-  ["grouped", '{{include "p" ( ( . ) )}}'],
-  ["aliased", '{{$r := .}}{{include "p" $r}}{{probe "r:alias" $r.a}}'],
-  ["piped onward", '{{include "p" .a|str}}'],
-  ["two sites", '{{include "p" .a}}{{include "p" .b}}'],
-  ["reassigned in if", '{{$r := .a}}{{if .c}}{{$r = .b}}{{end}}{{include "p" $r}}'],
-  ["with and else", '{{with .a}}{{include "p" .}}{{else}}{{include "p" .b}}{{end}}'],
-  ["with a variable", '{{with $x := .a}}{{include "p" $x.b}}{{probe "r:with" $x.x}}{{end}}'],
+// Each case with the data its entry body's calls pass: the differential
+// checks these are sound, and pinning them checks the tracer resolves as
+// much as the parse determines, since `unknown` passes the differential.
+const CORPUS: readonly (readonly [string, string, readonly StaticValue[]])[] = [
+  ["direct", '{{include "p" .}}', [data()]],
+  ["piped", '{{(.) | include "p"}}', [data()]],
+  ["grouped", '{{include "p" ( ( . ) )}}', [data()]],
+  ["aliased", '{{$r := .}}{{include "p" $r}}{{probe "r:alias" $r.a}}', [data()]],
+  ["piped onward", '{{include "p" .a|str}}', [data("a")]],
+  ["two sites", '{{include "p" .a}}{{include "p" .b}}', [data("a"), data("b")]],
+  ["reassigned in if", '{{$r := .a}}{{if .c}}{{$r = .b}}{{end}}{{include "p" $r}}', [UNKNOWN]],
+  [
+    "with and else",
+    '{{with .a}}{{include "p" .}}{{else}}{{include "p" .b}}{{end}}',
+    [data("a"), data("b")],
+  ],
+  [
+    "with a variable",
+    '{{with $x := .a}}{{include "p" $x.b}}{{probe "r:with" $x.x}}{{end}}',
+    [data("a", "b")],
+  ],
   [
     "else if",
     '{{with .c}}{{include "q" .}}{{else if .c}}{{include "p" .a}}{{else}}{{include "p" .b}}{{end}}',
+    [data("c"), data("a"), data("b")],
   ],
-  ["range body", '{{range .items}}{{include "p" .}}{{end}}'],
+  ["range body", '{{range .items}}{{include "p" .}}{{end}}', [UNKNOWN]],
   [
     "range else sees the whole value",
     '{{range $i, $e := .items}}{{else}}{{include "q" $e}}{{end}}',
+    [data("items")],
   ],
-  ["range assigns", '{{$r := .a}}{{range .items}}{{$r = .}}{{end}}{{include "p" $r}}'],
-  ["range assigns a decl", '{{$r := .a}}{{range $r = .items}}{{end}}{{include "q" $r}}'],
+  ["range assigns", '{{$r := .a}}{{range .items}}{{$r = .}}{{end}}{{include "p" $r}}', [UNKNOWN]],
+  ["range assigns a decl", '{{$r := .a}}{{range $r = .items}}{{end}}{{include "q" $r}}', [UNKNOWN]],
   [
     "shadowed in if",
     '{{$r := .a}}{{if .c}}{{$r := .b}}{{include "p" $r}}{{end}}{{include "p" $r}}',
+    [data("b"), data("a")],
   ],
-  ["assigned in an if pipe", '{{$r := .a}}{{if $r = .b}}{{end}}{{include "p" $r}}'],
-  ["$ reassigned", '{{$ = .a}}{{include "p" $}}{{probe "r:root" $.b}}'],
-  ["$ inside with", '{{with .a}}{{include "p" $}}{{end}}'],
-  ["declared in a group", '{{print ($x := .a)}}{{include "p" $x}}'],
+  ["assigned in an if pipe", '{{$r := .a}}{{if $r = .b}}{{end}}{{include "p" $r}}', [data("b")]],
+  ["$ reassigned", '{{$ = .a}}{{include "p" $}}{{probe "r:root" $.b}}', [data("a")]],
+  ["$ inside with", '{{with .a}}{{include "p" $}}{{end}}', [data()]],
+  ["declared in a group", '{{print ($x := .a)}}{{include "p" $x}}', [data("a")]],
   [
     "a group's declaration pops with its if",
     '{{$x := .b}}{{if .c}}{{print ($x := .a)}}{{include "p" $x}}{{end}}{{include "p" $x}}',
+    [data("a"), data("b")],
   ],
-  ["short-circuit", '{{$r := .a}}{{if and .c ($r = .b)}}{{end}}{{include "p" $r}}'],
+  ["short-circuit", '{{$r := .a}}{{if and .c ($r = .b)}}{{end}}{{include "p" $r}}', [UNKNOWN]],
+  [
+    "a short-circuit's first operand always runs",
+    '{{$r := .a}}{{if and ($r = .b) .c}}{{end}}{{include "p" $r}}',
+    [data("b")],
+  ],
+  [
+    "a short-circuit that may stop between assignments",
+    '{{$r := .a}}{{if and .c ($r = .x) .items ($r = .a)}}{{end}}{{include "q" $r}}',
+    [UNKNOWN],
+  ],
   [
     "break",
     '{{$r := .y}}{{range .items}}{{if .c}}{{$r = .x}}{{break}}{{end}}{{$r = .y}}{{end}}{{include "q" $r}}',
+    [UNKNOWN],
   ],
-  ["template without data", '{{template "q"}}{{template "p" .a}}'],
-  ["block", '{{block "b" .a}}{{probe "enter:b" $}}{{include "p" .}}{{end}}'],
-  ["chain", '{{include "p" (.a).b}}{{probe "r:chain" (.a).x}}'],
-  ["literal data", '{{include "q" 5}}{{include "q" "s"}}{{include "q" true}}{{include "q" nil}}'],
-  ["computed name", "{{include .name .a}}"],
+  ["template without data", '{{template "q"}}{{template "p" .a}}', [literal(null), data("a")]],
+  ["block", '{{block "b" .a}}{{probe "enter:b" $}}{{include "p" .}}{{end}}', [data("a")]],
+  ["chain", '{{include "p" (.a).b}}{{probe "r:chain" (.a).x}}', [data("a", "b")]],
+  [
+    "literal data",
+    '{{include "q" 5}}{{include "q" "s"}}{{include "q" true}}{{include "q" nil}}',
+    [literal(5), literal("s"), literal(true), literal(null)],
+  ],
+  ["computed name", "{{include .name .a}}", [data("a")]],
 ];
 
 // An input whose every object is distinct, so a match by identity names the path.
@@ -410,25 +472,7 @@ describe("Template.bodies — agrees with evaluation", () => {
     expect(probed).toBeGreaterThan(0);
   });
 
-  // The differential passes trivially on `unknown`; these pin that the
-  // corpus's resolvable cases are resolved.
-  it.each([
-    ["aliased", [data()]],
-    ["piped onward", [data("a")]],
-    ["shadowed in if", [data("b"), data("a")]],
-    ["assigned in an if pipe", [data("b")]],
-    ["$ reassigned", [data("a")]],
-    ["$ inside with", [data()]],
-    ["declared in a group", [data("a")]],
-    ["a group's declaration pops with its if", [data("a"), data("b")]],
-    ["range else sees the whole value", [data("items")]],
-    ["template without data", [literal(null), data("a")]],
-    ["chain", [data("a", "b")]],
-    ["literal data", [literal(5), literal("s"), literal(true), literal(null)]],
-    ["with a variable", [data("a", "b")]],
-    ["else if", [data("c"), data("a"), data("b")]],
-  ] as const)("%s resolves", (name, expected) => {
-    const entry = CORPUS.find(([n]) => n === name)?.[1] as string;
+  it.each(CORPUS)("%s resolves as far as the parse determines", (_case, entry, expected) => {
     expect(callData(parse(P + Q + entry))).toEqual(expected);
   });
 });

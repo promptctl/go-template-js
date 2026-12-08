@@ -11,8 +11,8 @@
  * value), not in scattered conditionals.
  *
  * [LAW:one-source-of-truth] Every position is a `Pos`, the one canonical
- * position type: each node's own `pos`, and the few source facts a node
- * holds without a node of their own (a chain's fields, a template name).
+ * position type: each node's own `pos`, and the one source fact a node holds
+ * without a node of its own, where a chain's fields start.
  */
 
 import type { Pos } from "./pos.js";
