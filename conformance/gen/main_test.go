@@ -146,6 +146,21 @@ func TestGenerateOnDeclaredRefusal(t *testing.T) {
 		}
 	})
 
+	t.Run("Go refuses at parse: records the stripped message", func(t *testing.T) {
+		dir := fixtureWith(t, `{{ "\xZZ" }}`, "expected-go-error.txt")
+
+		refused, err := generate(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !refused {
+			t.Error("refused = false, want true")
+		}
+		if got, want := readBack(t, dir, "expected-go-error.txt"), "invalid syntax\n"; got != want {
+			t.Errorf("recorded %q, want %q", got, want)
+		}
+	})
+
 	t.Run("Go renders: refuses rather than recording nothing", func(t *testing.T) {
 		dir := fixtureWith(t, `{{ upper "a" }}`, "expected-go-error.txt")
 
@@ -191,6 +206,33 @@ func TestGenerateOnDeclaredRender(t *testing.T) {
 			t.Error("a refused template left an expected.txt behind")
 		}
 	})
+
+	t.Run("Go refuses at parse: refuses, and says how to declare it", func(t *testing.T) {
+		dir := fixtureWith(t, `{{ "\q" }}`)
+
+		_, err := generate(dir)
+		if err == nil {
+			t.Fatal("expected an error when Go cannot parse a fixture that declared a render")
+		}
+		if !strings.Contains(err.Error(), "expected-go-error.txt") {
+			t.Errorf("error %q does not say how to declare the refusal", err)
+		}
+	})
+}
+
+// A parse error's wrapper names the fixture and a line, nothing else; a
+// message in any other shape is not recorded as Go's.
+func TestParseErrorCore(t *testing.T) {
+	core, err := parseErrorCore("lit", errors.New("template: lit:3: malformed character constant: 'ab'"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := "malformed character constant: 'ab'"; core != want {
+		t.Errorf("core = %q, want %q", core, want)
+	}
+	if _, err := parseErrorCore("lit", errors.New("template: other:3: invalid syntax")); err == nil {
+		t.Error("accepted a wrapper naming a different template")
+	}
 }
 
 func readBack(t *testing.T, dir, name string) string {

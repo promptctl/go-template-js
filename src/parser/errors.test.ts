@@ -127,21 +127,24 @@ describe("ParseError — curated scenarios from the parser", () => {
     }
   });
 
-  it("flags a bad escape sequence", () => {
+  it("flags a malformed escape at the escape itself, in Go's words", () => {
     let err: unknown;
     try {
-      parse('{{ "\\q" }}');
+      parse('{{ "ok \\x4Z" }}');
     } catch (e) {
       err = e;
     }
     expect(err).toBeInstanceOf(ParseError);
     if (err instanceof ParseError) {
-      expect(err.message).toMatch(/bad escape sequence \\q/);
+      expect(err.message).toBe("invalid syntax");
+      expect(err.found).toBe("\\x4Z");
+      // `{{ "ok ` is 7 characters, so the backslash is column 8.
+      expect(err.pos).toEqual({ line: 1, column: 8, offset: 7 });
     }
   });
 
-  it("flags an unterminated string literal", () => {
-    expect(() => parse('{{ "no end ')).toThrow(/unterminated string/);
+  it("flags an unterminated quoted string", () => {
+    expect(() => parse('{{ "no end ')).toThrow(/unterminated quoted string/);
   });
 
   it("flags an empty action", () => {

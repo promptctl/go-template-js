@@ -67,6 +67,17 @@ export interface Token {
   readonly trimRight?: boolean;
 }
 
+/** The quote that opens an interpreted literal: a string ("…") or a character constant ('…'). */
+export type Quote = '"' | "'";
+
+// What each interpreted quote lexes to, and Go's words for one left open.
+const INTERPRETED: Readonly<
+  Record<Quote, { readonly kind: TokenType; readonly unterminated: string }>
+> = {
+  '"': { kind: "String", unterminated: "unterminated quoted string" },
+  "'": { kind: "Char", unterminated: "unterminated character constant" },
+};
+
 const KEYWORDS = new Map<string, TokenType>([
   ["if", "If"],
   ["else", "Else"],
@@ -88,11 +99,12 @@ const KEYWORDS = new Map<string, TokenType>([
  * derived mechanically: `<left>-` opens with-trim and `-<right>` closes
  * with-trim, matching Go's `text/template`.
  *
- * [LAW:types-are-the-program] Both sides are required if specified —
- * neither may be empty. This is a stronger theorem than Go's API
- * (which lets one side default while the other is set) and forbids
- * the half-configured state that would otherwise have to be defended
- * against at every internal use site.
+ * [LAW:types-are-the-program] Both sides are required if specified.
+ * This is a stronger theorem than Go's API (which lets one side default
+ * while the other is set) and forbids the half-configured state that
+ * would otherwise have to be defended against at every internal use
+ * site. Non-emptiness is not in the type: the engine's config boundary
+ * (`validateDelims` in src/evaluator/evaluator.ts) refuses an empty side.
  */
 export interface Delims {
   readonly left: string;
@@ -349,11 +361,10 @@ export class Lexer {
         this.advanceBy(1);
         return this.makeToken("Assign", "=", start);
       case '"':
-        return this.readQuotedString(start);
+      case "'":
+        return this.readInterpreted(start, ch);
       case "`":
         return this.readRawString(start);
-      case "'":
-        return this.readChar(start);
     }
 
     // Variable: $name or $ alone.
@@ -390,32 +401,29 @@ export class Lexer {
   // Literals + identifiers.
   // ---------------------------------------------------------------------
 
-  private readQuotedString(start: Pos): Token {
+  // An interpreted literal, "…" or '…', scanned as Go's lexQuote and lexChar
+  // scan it: a backslash takes the next character with it, and the literal is
+  // unterminated if it meets a newline or the end of input first — even
+  // straight after a backslash. Escapes are decoded later (literal.ts).
+  private readInterpreted(start: Pos, quote: Quote): Token {
+    const { kind, unterminated } = INTERPRETED[quote];
     const startOffset = this.offset;
     this.advanceBy(1);
-    while (this.offset < this.src.length) {
-      const c = this.src[this.offset];
+    for (let c = this.src[this.offset]; c !== quote; c = this.src[this.offset]) {
       if (c === "\\") {
-        // Skip escape sequence (consume the next char, no decoding here).
         this.advanceBy(1);
-        if (this.offset < this.src.length) this.advanceBy(1);
-        continue;
+        c = this.src[this.offset];
       }
-      if (c === "\n") {
-        throw this.err("newline in interpreted string", start, {
-          found: "\\n",
+      if (c === undefined || c === "\n") {
+        throw this.err(unterminated, start, {
+          expected: quote,
+          found: c === undefined ? "end of input" : "newline",
         });
-      }
-      if (c === '"') {
-        this.advanceBy(1);
-        return this.makeToken("String", this.src.slice(startOffset, this.offset), start);
       }
       this.advanceBy(1);
     }
-    throw this.err("unterminated string literal", start, {
-      expected: '"',
-      found: "end of input",
-    });
+    this.advanceBy(1);
+    return this.makeToken(kind, this.src.slice(startOffset, this.offset), start);
   }
 
   private readRawString(start: Pos): Token {
@@ -428,33 +436,8 @@ export class Lexer {
       }
       this.advanceBy(1);
     }
-    throw this.err("unterminated raw string literal", start, {
+    throw this.err("unterminated raw quoted string", start, {
       expected: "`",
-      found: "end of input",
-    });
-  }
-
-  private readChar(start: Pos): Token {
-    const startOffset = this.offset;
-    this.advanceBy(1);
-    while (this.offset < this.src.length) {
-      const c = this.src[this.offset];
-      if (c === "\\") {
-        this.advanceBy(1);
-        if (this.offset < this.src.length) this.advanceBy(1);
-        continue;
-      }
-      if (c === "\n") {
-        throw this.err("newline in rune literal", start, { found: "\\n" });
-      }
-      if (c === "'") {
-        this.advanceBy(1);
-        return this.makeToken("Char", this.src.slice(startOffset, this.offset), start);
-      }
-      this.advanceBy(1);
-    }
-    throw this.err("unterminated rune literal", start, {
-      expected: "'",
       found: "end of input",
     });
   }

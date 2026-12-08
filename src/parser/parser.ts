@@ -41,6 +41,7 @@ import type {
 } from "./ast.js";
 import { ParseError } from "./errors.js";
 import { type Delims, Lexer, type Token, type TokenType } from "./lexer.js";
+import { unquote, unquoteChar } from "./literal.js";
 import type { Pos } from "./pos.js";
 
 // ---------------------------------------------------------------------------
@@ -538,7 +539,7 @@ class Parser {
         found: tokenLabel(t),
       });
     }
-    return decodeStringLiteral(t.value, t.pos, this.source);
+    return unquote(t, this.source);
   }
 
   // -------------------------------------------------------------------
@@ -643,7 +644,7 @@ class Parser {
           type: "String",
           pos: t.pos,
           raw: t.value,
-          value: decodeStringLiteral(t.value, t.pos, this.source),
+          value: unquote(t, this.source),
         } satisfies StringNode;
       case "Number":
         return numberFromToken(t);
@@ -783,7 +784,7 @@ function numberFromToken(t: Token): NumberNode {
 }
 
 function runeNumberFromToken(t: Token, source: string): NumberNode {
-  const inner = decodeRuneLiteral(t.value, t.pos, source);
+  const inner = unquoteChar(t, source);
   return {
     type: "Number",
     pos: t.pos,
@@ -811,103 +812,4 @@ function parseIntegerLiteral(text: string): bigint {
 
 function parseFloatLiteral(text: string): number {
   return Number(text);
-}
-
-function decodeStringLiteral(raw: string, pos: Pos, source: string): string {
-  if (raw.startsWith("`")) {
-    return raw.slice(1, -1);
-  }
-  // Interpreted string: process escapes.
-  let out = "";
-  for (let i = 1; i < raw.length - 1; i++) {
-    const c = raw[i];
-    if (c !== "\\") {
-      out += c;
-      continue;
-    }
-    const next = raw[++i];
-    switch (next) {
-      case "n":
-        out += "\n";
-        break;
-      case "t":
-        out += "\t";
-        break;
-      case "r":
-        out += "\r";
-        break;
-      case "\\":
-        out += "\\";
-        break;
-      case '"':
-        out += '"';
-        break;
-      case "'":
-        out += "'";
-        break;
-      case "a":
-        out += "\x07";
-        break;
-      case "b":
-        out += "\b";
-        break;
-      case "f":
-        out += "\f";
-        break;
-      case "v":
-        out += "\v";
-        break;
-      case "0":
-      case "1":
-      case "2":
-      case "3":
-      case "4":
-      case "5":
-      case "6":
-      case "7": {
-        // Octal — 3 digits total including the `next`.
-        const digits = next + (raw[i + 1] ?? "") + (raw[i + 2] ?? "");
-        i += 2;
-        out += String.fromCodePoint(Number.parseInt(digits, 8));
-        break;
-      }
-      case "x": {
-        const digits = (raw[i + 1] ?? "") + (raw[i + 2] ?? "");
-        i += 2;
-        out += String.fromCodePoint(Number.parseInt(digits, 16));
-        break;
-      }
-      case "u": {
-        const digits = raw.slice(i + 1, i + 5);
-        i += 4;
-        out += String.fromCodePoint(Number.parseInt(digits, 16));
-        break;
-      }
-      case "U": {
-        const digits = raw.slice(i + 1, i + 9);
-        i += 8;
-        out += String.fromCodePoint(Number.parseInt(digits, 16));
-        break;
-      }
-      default:
-        throw new ParseError(`bad escape sequence \\${next}`, pos, {
-          expected: "valid escape sequence",
-          found: `\\${next}`,
-          source,
-        });
-    }
-  }
-  return out;
-}
-
-function decodeRuneLiteral(raw: string, pos: Pos, source: string): number {
-  // raw is `'x'` — slice the inner content and reuse the string decoder
-  // by wrapping in double quotes (after escaping a literal `"`).
-  const inner = raw.slice(1, -1);
-  const escaped = inner.replace(/"/g, '\\"');
-  const decoded = decodeStringLiteral(`"${escaped}"`, pos, source);
-  if (decoded.length === 0) {
-    throw new ParseError("empty rune literal", pos, { source });
-  }
-  return decoded.codePointAt(0) ?? 0;
 }

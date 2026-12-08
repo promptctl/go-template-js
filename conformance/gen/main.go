@@ -5,8 +5,8 @@
 // (with Masterminds/sprig registered), and records what Go did.
 //
 // Go does one of two things with a template, so a fixture records one
-// of two outcomes: rendered bytes in expected.txt, or a refusal in
-// expected-go-error.txt. Which one a fixture wants is the fixture's own
+// of two outcomes: rendered bytes in expected.txt, or a refusal — at
+// parse or at execution — in expected-go-error.txt. Which one a fixture wants is the fixture's own
 // declaration — the author creates an empty expected-go-error.txt and
 // this program fills it — never a reading of what Go happened to do on
 // the day of the last regen. [LAW:no-silent-failure] A sprig or Go bump
@@ -209,11 +209,17 @@ func generate(dir string) (bool, error) {
 		}
 		tpl = tpl.Delims(cfg.Delims[0], cfg.Delims[1])
 	}
-	// A template Go cannot parse is a broken fixture either way: the
-	// refusals this corpus records are execution refusals, which is
-	// where argument counts are checked.
-	if _, err := tpl.Parse(string(tplBytes)); err != nil {
-		return false, fmt.Errorf("parse template: %w", err)
+	// Go refuses a template either here, at parse (a malformed literal),
+	// or below, at execution (a wrong argument count).
+	if _, parseErr := tpl.Parse(string(tplBytes)); parseErr != nil {
+		if kind == outcomeRender {
+			return false, fmt.Errorf("parse template: %w\n%s", parseErr, declareRefusalHint)
+		}
+		core, err := parseErrorCore(name, parseErr)
+		if err != nil {
+			return false, err
+		}
+		return true, os.WriteFile(refusalPath, []byte(core+"\n"), 0o644)
 	}
 
 	// Render into memory rather than onto the expected file, so which
@@ -229,10 +235,7 @@ func generate(dir string) (bool, error) {
 
 	if kind == outcomeRender {
 		if execErr != nil {
-			return false, fmt.Errorf(
-				"execute template: %w\n"+
-					"    (if this refusal is the fixture's point, declare it by creating "+
-					"an empty expected-go-error.txt in the fixture directory)", execErr)
+			return false, fmt.Errorf("execute template: %w\n%s", execErr, declareRefusalHint)
 		}
 		return false, os.WriteFile(expectedPath, rendered.Bytes(), 0o644)
 	}
@@ -248,6 +251,28 @@ func generate(dir string) (bool, error) {
 		return false, err
 	}
 	return true, os.WriteFile(refusalPath, []byte(core+"\n"), 0o644)
+}
+
+const declareRefusalHint = "    (if this refusal is the fixture's point, declare it by creating " +
+	"an empty expected-go-error.txt in the fixture directory)"
+
+// parseErrorCore strips text/template's parse-error wrapper,
+// `template: <name>:<line>: `, leaving Go's sentence — `invalid syntax`.
+// The engine carries the location as structured `pos`, as with
+// execution errors (goErrorCore). [LAW:no-silent-failure] An
+// unrecognised shape stops the line rather than recording a guess.
+func parseErrorCore(name string, parseErr error) (string, error) {
+	full := parseErr.Error()
+	wrapper := regexp.MustCompile(`^template: ` + regexp.QuoteMeta(name) + `:\d+: `)
+	loc := wrapper.FindStringIndex(full)
+	if loc == nil {
+		return "", fmt.Errorf("parse error has no recognisable location prefix: %q", full)
+	}
+	core := full[loc[1]:]
+	if core == "" {
+		return "", fmt.Errorf("parse error carries an empty message: %q", full)
+	}
+	return core, nil
 }
 
 // executingMarker is the context Go puts before the node: `executing`,
