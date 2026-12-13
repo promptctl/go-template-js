@@ -323,6 +323,12 @@ export interface TemplateFunc {
    */
   readonly fn: (...args: never[]) => unknown;
   /**
+   * Receive the host's evaluation context as the first parameter of `fn`.
+   * Its type is unknown to the engine and its value is undefined when
+   * omitted. Only template arguments count toward `arity` and `argTypes`.
+   */
+  readonly contextual?: true;
+  /**
    * Declared positional parameter types. Required.
    *
    * How the slots cover the supplied arguments is `arity`'s job: an
@@ -784,6 +790,9 @@ interface Arms {
 }
 
 interface EvalContext<T> {
+  // [LAW:no-ambient-temporal-coupling] Each invocation owns its host state.
+  // Sub-templates inherit it even when their dot and root are replaced.
+  readonly host: unknown;
   // Where a fragment goes once produced. The root evaluation's sink
   // pushes through `emitted` onto the output; `include`'s sink captures
   // the fragment for composition. A later action can emit the composed T.
@@ -850,8 +859,8 @@ const notDefined = (name: string): string => `template ${JSON.stringify(name)} i
 // exposing the parsed AST shape on the public type surface.
 let internalCreateTemplate: <U>(
   source: string,
-  evaluate: (scope: unknown) => U[],
-  evaluateDefine: (name: string, scope: unknown) => U[],
+  evaluate: Template<U>["evaluate"],
+  evaluateDefine: Template<U>["evaluateDefine"],
   defines: Defines,
   referencedFunctions: ReadonlySet<string>,
   referencedCalls: readonly ReferencedCall[],
@@ -908,8 +917,8 @@ export type ReferencedArg =
 
 export class Template<T> {
   readonly source: string;
-  private readonly _evaluate: (scope: unknown) => T[];
-  private readonly _evaluateDefine: (name: string, scope: unknown) => T[];
+  private readonly _evaluate: Template<T>["evaluate"];
+  private readonly _evaluateDefine: Template<T>["evaluateDefine"];
   private readonly _defines: Defines;
   // [LAW:types-are-the-program] The set of FuncMap names this template
   // references, computed ONCE from the parsed AST at construction. A name here
@@ -926,8 +935,8 @@ export class Template<T> {
 
   private constructor(
     source: string,
-    evaluate: (scope: unknown) => T[],
-    evaluateDefine: (name: string, scope: unknown) => T[],
+    evaluate: Template<T>["evaluate"],
+    evaluateDefine: Template<T>["evaluateDefine"],
     defines: Defines,
     referencedFunctions: ReadonlySet<string>,
     referencedCalls: readonly ReferencedCall[],
@@ -943,8 +952,8 @@ export class Template<T> {
   static {
     internalCreateTemplate = <U>(
       source: string,
-      evaluate: (scope: unknown) => U[],
-      evaluateDefine: (name: string, scope: unknown) => U[],
+      evaluate: Template<U>["evaluate"],
+      evaluateDefine: Template<U>["evaluateDefine"],
       defines: Defines,
       referencedFunctions: ReadonlySet<string>,
       referencedCalls: readonly ReferencedCall[],
@@ -965,8 +974,8 @@ export class Template<T> {
     return this._defines;
   }
 
-  evaluate(scope: unknown): T[] {
-    return this._evaluate(scope);
+  evaluate(scope: unknown, context?: unknown): T[] {
+    return this._evaluate(scope, context);
   }
 
   /**
@@ -975,8 +984,8 @@ export class Template<T> {
    * `ExecuteTemplate` does. The output is the same `T[]` a whole-template
    * {@link evaluate} produces, through the same `emitted` / `decided` hooks.
    */
-  evaluateDefine(name: string, scope: unknown): T[] {
-    return this._evaluateDefine(name, scope);
+  evaluateDefine(name: string, scope: unknown, context?: unknown): T[] {
+    return this._evaluateDefine(name, scope, context);
   }
 
   /**
@@ -1220,16 +1229,18 @@ export class Engine<T> {
     const parsed = parseSource(source, this.delims, inherit);
     return internalCreateTemplate(
       parsed.source,
-      (scope) =>
-        this.evalParsed(parsed, scope, (root, ctx) => this.evalList(parsed.root, root, ctx)),
-      (name, scope) => {
+      (scope, context) =>
+        this.evalParsed(parsed, scope, context, (root, ctx) =>
+          this.evalList(parsed.root, root, ctx),
+        ),
+      (name, scope, context) => {
         // The call is the host's, at no place in any source. A name it
         // cannot find is the host's mistake, as Go's ExecuteTemplate returns
         // a plain error; the define itself runs as if called from its own
         // body, in the source that declared it.
         const entry = lookupDefine(parsed.defines, name);
         if (!entry) throw new Error(notDefined(name));
-        return this.evalParsed(parsed, scope, (root, ctx) =>
+        return this.evalParsed(parsed, scope, context, (root, ctx) =>
           this.renderDefine(name, entry, root.dot, entry.list.pos, {
             ...ctx,
             source: entry.source,
@@ -1245,12 +1256,12 @@ export class Engine<T> {
   /**
    * Convenience sugar for `parse(src).evaluate.bind(template)`.
    *
-   * Returns a closure that takes a scope and produces T[]. Useful when
+   * Returns a closure taking scope and optional host context. Useful when
    * the template is parsed once at module load and called many times.
    */
-  compile(source: string): (scope: unknown) => T[] {
+  compile(source: string): Template<T>["evaluate"] {
     const template = this.parse(source);
-    return (scope: unknown) => template.evaluate(scope);
+    return template.evaluate.bind(template);
   }
 
   /**
@@ -1259,8 +1270,8 @@ export class Engine<T> {
    * Accepts only Templates produced by `engine.parse(src)` so the
    * public type surface stays clear of internal AST shapes.
    */
-  evaluate(template: Template<T>, scope: unknown): T[] {
-    return template.evaluate(scope);
+  evaluate(template: Template<T>, scope: unknown, context?: unknown): T[] {
+    return template.evaluate(scope, context);
   }
 
   // [LAW:single-enforcer] All evaluation flows through here; the
@@ -1268,11 +1279,13 @@ export class Engine<T> {
   private evalParsed(
     parsed: ParseResult,
     scope: unknown,
+    host: unknown,
     body: (root: Scope, ctx: EvalContext<T>) => void,
   ): T[] {
     const out: T[] = [];
     const root = rootScope({ value: scope, provenance: NO_PROVENANCE });
     const ctx: EvalContext<T> = {
+      host,
       emit: (value, provenance) =>
         out.push(this.emitted(value, allMarks(provenance), styleOnlyOf(provenance))),
       decided: this.decided,
@@ -1849,9 +1862,10 @@ export class Engine<T> {
       // The call's own marks join its result's text — the text side of
       // whichever view the enclosing argument's role chose, so a call in a
       // `"style"` argument still reaches the outer result as style.
+      const inputs = fn.contextual ? [ctx.host, ...args] : args;
       const carrier = isInclude(fn)
         ? this.include(name, args[0] as string, args[1], pos, ctx, reads)
-        : (fn.fn as (...a: unknown[]) => unknown)(...args);
+        : (fn.fn as (...a: unknown[]) => unknown)(...inputs);
       reads.strings = reads.text.size || reads.style.size ? undefined : stringDomain(carrier);
       result = readCarrier(carrier, reads.text);
     } catch (thrown) {
