@@ -130,6 +130,32 @@ const engine = createEngine<Frag>({
 
 Use `"liftable"` for any consumer-defined function whose slot should accept either a `T` value or a string literal. The body, by contract, only ever receives `T` — the gate owns the lift, so the body has no string-vs-`T` discrimination to do.
 
+### Per-evaluation context
+
+Pass a second argument when evaluating a template to supply host data such as a frame time. Functions with `contextual: true` receive it before their template arguments. The host chooses the context type, so check it where the function receives it.
+
+```ts
+const engine = createEngine<string>({
+  fromString: s => s,
+  funcs: {
+    at: {
+      contextual: true,
+      fn: (time: unknown, label: string) => {
+        if (typeof time !== "number") throw new TypeError("at requires a frame time")
+        return `${label} at ${time}s`
+      },
+      argTypes: ["string"],
+      arity: { kind: "exact" },
+    },
+  },
+})
+const draw = engine.compile("{{ .name | at }}")
+draw({ name: "start" }, 0) // ["start at 0s"]
+draw({ name: "end" }, 3)   // ["end at 3s"]
+```
+
+The same optional argument follows scope in `template.evaluate`, `template.evaluateDefine`, and `engine.evaluate`. Omitting it supplies `undefined`. Named templates and includes inherit the calling evaluation’s context. A nested call from JavaScript starts its own evaluation. The context stays outside dot and root, and only template arguments participate in arity and type checks.
+
 ### Provenance: `marked`, `emitted` and `decided`
 
 Some funcs return values that change on their own, such as an animation's `tween` or a clock. The host then needs to know which output depends on them. A number or a string cannot carry that fact, so the engine carries it beside the value. A func marks its call by returning `marked(value, ...tokens)`. The template sees `value` exactly as if it had been returned directly, and the arity is unchanged. Two optional `EngineConfig` hooks then report each token wherever the output depends on it:
