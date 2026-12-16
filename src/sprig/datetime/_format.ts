@@ -10,7 +10,7 @@
  * Round-trips Go's exact output for every tested layout.
  *
  * [LAW:one-source-of-truth] Format-token definitions live here only;
- * the parser in `_parse.ts` imports the same token list inverted.
+ * observers see the exact tokens consumed during formatting.
  */
 
 import type { ZoneParts } from "./_zone.js";
@@ -213,15 +213,21 @@ const TOKENS: [string, Replacer][] = [
 
 /**
  * Format `zoneParts` according to Go's reference-time layout string.
- * Literal characters pass through unchanged.
+ * Literal characters pass through unchanged. onToken observes each matched
+ * reference token in order, even when a trimmed fraction prints nothing.
  */
-export function formatGoLayout(layout: string, z: ZoneParts): string {
+export function formatGoLayout(
+  layout: string,
+  z: ZoneParts,
+  onToken?: (token: string) => void,
+): string {
   let result = "";
   let i = 0;
   while (i < layout.length) {
     let matched = false;
     for (const [token, replacer] of TOKENS) {
       if (layout.startsWith(token, i)) {
+        onToken?.(token);
         result += replacer(z);
         i += token.length;
         matched = true;

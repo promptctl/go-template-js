@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { dateInZone } from "./dateInZone.js";
+import { dateFunctions, systemDates } from "./_calendar.js";
 
 // Go's reference time as a UTC Date.
 const REF_DATE = new Date("2006-01-02T15:04:05Z");
+
+const { dateInZone } = dateFunctions(systemDates);
 
 describe("sprig.dateInZone", () => {
   it("formats RFC3339 in UTC", () => {

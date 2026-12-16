@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { date } from "./date.js";
+import { dateFunctions, systemDates } from "./_calendar.js";
 
 const REF_DATE = new Date("2006-01-02T15:04:05Z");
 const hostTz = process.env.TZ;
+
+const { date } = dateFunctions(systemDates);
 
 describe("sprig.date", () => {
   afterEach(() => {

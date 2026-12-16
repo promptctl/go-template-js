@@ -11,32 +11,12 @@
  */
 
 import type { FuncMap } from "../../evaluator/evaluator.js";
+import { dateFunctions, type SprigDateSources, systemDates } from "./_calendar.js";
 import type { Clock } from "./_clock.js";
-import { ago } from "./ago.js";
-import { date } from "./date.js";
-import { dateInZone } from "./dateInZone.js";
-import { dateModify } from "./dateModify.js";
 import { duration } from "./duration.js";
 import { durationRound } from "./durationRound.js";
-import { htmlDate } from "./htmlDate.js";
-import { htmlDateInZone } from "./htmlDateInZone.js";
 import { now } from "./now.js";
 import { toDate } from "./toDate.js";
-import { unixEpoch } from "./unixEpoch.js";
-
-export {
-  ago,
-  date,
-  dateInZone,
-  dateModify,
-  duration,
-  durationRound,
-  htmlDate,
-  htmlDateInZone,
-  now,
-  toDate,
-  unixEpoch,
-};
 
 /**
  * Build the sprig date/time FuncMap.
@@ -45,60 +25,66 @@ export {
  *   Pass a frozen clock for deterministic test output (mirrors
  *   `EngineConfig.clock`).
  */
-export function sprigDatetime(clock: Clock = () => new Date()): FuncMap {
+export function sprigDatetime(clock: Clock = systemDates.clock): FuncMap {
+  return sprigDatetimeIn({ ...systemDates, clock });
+}
+
+/** Build the same FuncMap with host-supplied time, calendar and parsing. */
+export function sprigDatetimeIn(sources: SprigDateSources): FuncMap {
+  const dates = dateFunctions(sources);
   return {
     now: {
-      fn: () => now(clock),
+      fn: () => now(sources.clock),
       argTypes: [],
       arity: { kind: "exact" },
     },
     date: {
-      fn: (format, t) => date(format as string, t),
+      fn: dates.date,
       argTypes: ["string", "value"],
       arity: { kind: "exact" },
     },
     dateInZone: {
-      fn: (format, t, zone) => dateInZone(format as string, t, zone as string),
+      fn: dates.dateInZone,
       argTypes: ["string", "value", "string"],
       arity: { kind: "exact" },
     },
     dateModify: {
-      fn: (dur, t) => dateModify(dur as string, t),
+      fn: dates.dateModify,
       argTypes: ["string", "value"],
       arity: { kind: "exact" },
     },
     htmlDate: {
-      fn: (t) => htmlDate(t),
+      fn: dates.htmlDate,
       argTypes: ["value"],
       arity: { kind: "exact" },
     },
     htmlDateInZone: {
-      fn: (t, zone) => htmlDateInZone(t, zone as string),
+      fn: dates.htmlDateInZone,
       argTypes: ["value", "string"],
       arity: { kind: "exact" },
     },
     duration: {
-      fn: (sec) => duration(sec),
+      fn: duration,
       argTypes: ["value"],
       arity: { kind: "exact" },
     },
     durationRound: {
-      fn: (d) => durationRound(d),
+      fn: durationRound,
       argTypes: ["value"],
       arity: { kind: "exact" },
     },
     toDate: {
-      fn: (format, s) => toDate(format as string, s as string),
+      fn: toDate,
       argTypes: ["string", "string"],
       arity: { kind: "exact" },
     },
     ago: {
-      fn: (t) => ago(t, clock),
+      fn: dates.ago,
       argTypes: ["value"],
       arity: { kind: "exact" },
     },
     unixEpoch: {
-      fn: (t) => unixEpoch(t),
+      fn: dates.unixEpoch,
       argTypes: ["value"],
       arity: { kind: "exact" },
     },

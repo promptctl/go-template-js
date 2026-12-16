@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { unixEpoch } from "./unixEpoch.js";
+import { dateFunctions, systemDates } from "./_calendar.js";
+
+const { unixEpoch } = dateFunctions(systemDates);
 
 describe("sprig.unixEpoch", () => {
   it("returns seconds since epoch as string", () => {
