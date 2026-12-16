@@ -89,7 +89,8 @@ export function formatDurationNs(ns: number): string {
   } else if (abs < NS_PER.s) {
     out = fmtSubUnit(abs, NS_PER.ms, 6, "ms");
   } else {
-    out = fmtGeqSecond(abs);
+    const fraction = abs % NS_PER.s;
+    out = fmtGeqSecond((abs - fraction) / NS_PER.s, fraction);
   }
 
   return negative ? `-${out}` : out;
@@ -104,15 +105,16 @@ function fmtSubUnit(abs: number, unit: number, fracDigits: number, suffix: strin
   return `${whole}.${fracStr}${suffix}`;
 }
 
-/** Format durations >= 1 second as Go does. */
-function fmtGeqSecond(abs: number): string {
-  const h = Math.floor(abs / NS_PER.h);
-  abs -= h * NS_PER.h;
-  const m = Math.floor(abs / NS_PER.m);
-  abs -= m * NS_PER.m;
-  // abs is now nanoseconds in the current second slot (0..59_999_999_999)
-  const s = Math.floor(abs / NS_PER.s);
-  const nsFrac = abs - s * NS_PER.s;
+/** Whole seconds stay exact even when their nanoseconds would lose precision. */
+export function formatDurationSeconds(seconds: number): string {
+  if (!Number.isInteger(seconds)) return formatDurationNs(secondsToNs(seconds));
+  return (seconds < 0 ? "-" : "") + fmtGeqSecond(Math.abs(seconds), 0);
+}
+
+function fmtGeqSecond(seconds: number, nsFrac: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor(seconds / 60) % 60;
+  const s = seconds % 60;
 
   // Format seconds, optionally with nanosecond fraction.
   const secStr =

@@ -1,4 +1,4 @@
-import { formatDurationNs, secondsToNs } from "./_duration.js";
+import { formatDurationSeconds } from "./_duration.js";
 
 /**
  * `duration sec` — seconds → Go-style duration string.
@@ -14,9 +14,8 @@ import { formatDurationNs, secondsToNs } from "./_duration.js";
 export function duration(sec: unknown): string {
   if (typeof sec === "string") {
     const n = parseInt(sec, 10);
-    return Number.isNaN(n) ? "0s" : formatDurationNs(secondsToNs(n));
+    return Number.isNaN(n) ? "0s" : formatDurationSeconds(n);
   }
-  if (typeof sec === "bigint") return formatDurationNs(secondsToNs(Number(sec)));
-  if (typeof sec === "number") return formatDurationNs(secondsToNs(sec));
+  if (typeof sec === "bigint" || typeof sec === "number") return formatDurationSeconds(Number(sec));
   return "0s";
 }

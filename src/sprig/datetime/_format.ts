@@ -7,10 +7,9 @@
  *
  * Strategy: greedy left-to-right scan — try each known token at the
  * current position (longest first); pass literal characters through.
- * Round-trips Go's exact output for every tested layout.
  *
- * [LAW:one-source-of-truth] Format-token definitions live here only;
- * observers see the exact tokens consumed during formatting.
+ * [LAW:one-source-of-truth] A formatting observer sees the same tokens
+ * that produce the output, including those whose replacement is empty.
  */
 
 import type { ZoneParts } from "./_zone.js";
@@ -64,6 +63,20 @@ const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
+
+// [LAW:one-source-of-truth] Both clocks describe one civil hour.
+function hour12(z: ZoneParts): number {
+  return z.hour % 12 || 12;
+}
+
+// [LAW:no-silent-failure] A host calendar outside the name table is an
+// input error. Substituting January or Monday would silently change the date.
+function nameAt(table: readonly string[], index: number): string {
+  const name = table[index];
+  if (name === undefined)
+    throw new RangeError(`Invalid calendar index ${index} for ${table.length} names`);
+  return name;
+}
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
@@ -170,9 +183,9 @@ const TOKENS: [string, Replacer][] = [
     },
   ],
   // 7-char
-  ["January", (z) => MONTHS_LONG[z.month - 1] ?? "January"],
+  ["January", (z) => nameAt(MONTHS_LONG, z.month - 1)],
   // 6-char
-  ["Monday", (z) => WEEKDAYS_LONG[z.weekday] ?? "Monday"],
+  ["Monday", (z) => nameAt(WEEKDAYS_LONG, z.weekday)],
   ["Z07:00", (z) => fmtOffsetColonZ(z.offsetSeconds)],
   ["-07:00", (z) => fmtOffsetColon(z.offsetSeconds)],
   // 5-char
@@ -182,8 +195,8 @@ const TOKENS: [string, Replacer][] = [
   // Go: sign, then the magnitude padded to four digits (-5 → "-0005").
   ["2006", (z) => `${z.year < 0 ? "-" : ""}${String(Math.abs(z.year)).padStart(4, "0")}`],
   // 3-char
-  ["Jan", (z) => MONTHS_SHORT[z.month - 1] ?? "Jan"],
-  ["Mon", (z) => WEEKDAYS_SHORT[z.weekday] ?? "Mon"],
+  ["Jan", (z) => nameAt(MONTHS_SHORT, z.month - 1)],
+  ["Mon", (z) => nameAt(WEEKDAYS_SHORT, z.weekday)],
   ["MST", (z) => z.tzAbbr],
   ["-07", (z) => fmtOffsetHour(z.offsetSeconds)],
   ["Z07", (z) => fmtOffsetHourZ(z.offsetSeconds)],
@@ -193,7 +206,7 @@ const TOKENS: [string, Replacer][] = [
   ["02", (z) => pad2(z.day)],
   // Space-padded day: `_2` is underscore+2 in the format string.
   ["_2", (z) => spacePad2(z.day)],
-  ["03", (z) => pad2(z.hour12)],
+  ["03", (z) => pad2(hour12(z))],
   ["04", (z) => pad2(z.minute)],
   ["05", (z) => pad2(z.second)],
   ["06", (z) => pad2(Math.abs(z.year) % 100)],
@@ -202,7 +215,7 @@ const TOKENS: [string, Replacer][] = [
   // 1-char
   ["1", (z) => String(z.month)],
   ["2", (z) => String(z.day)],
-  ["3", (z) => String(z.hour12)],
+  ["3", (z) => String(hour12(z))],
   ["4", (z) => String(z.minute)],
   ["5", (z) => String(z.second)],
 ];

@@ -1,5 +1,5 @@
 import type { Clock } from "./_clock.js";
-import { formatDurationNs, secondsToNs } from "./_duration.js";
+import { formatDurationSeconds } from "./_duration.js";
 
 /** `ago t` — Go-style duration since an instant, rounded to seconds. */
 export function ago(
@@ -8,13 +8,14 @@ export function ago(
   onValidity?: (fromMs: number, untilMs: number) => void,
 ): string {
   const then = date.getTime();
-  const elapsed = clock().getTime() - then;
-  if (!Number.isFinite(elapsed)) throw new Error("sprig: cannot compute ago for an invalid date");
+  const now = clock().getTime();
 
-  // [LAW:one-source-of-truth] Math.round includes the lower half-second tie
-  // and excludes the upper one, even for dates in the future.
-  const seconds = Math.round(elapsed / 1000);
-  const center = then + seconds * 1000;
-  onValidity?.(center - 500, center + 500);
-  return formatDurationNs(secondsToNs(seconds));
+  // [LAW:one-source-of-truth] Place each timestamp in seconds relative to
+  // the lower half-second tie. Subtracting the timestamps in milliseconds
+  // first can exceed Number.MAX_SAFE_INTEGER and move the tie by a millisecond.
+  const offset = (then % 1000) - 500;
+  const bucket = Math.floor((now - offset) / 1000);
+  const from = bucket * 1000 + offset;
+  onValidity?.(from, from + 1000);
+  return formatDurationSeconds(bucket - Math.trunc(then / 1000));
 }

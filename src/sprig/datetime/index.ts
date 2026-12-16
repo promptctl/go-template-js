@@ -6,8 +6,8 @@
  * All "current time" reads go through the `clock` seam so tests can
  * freeze time deterministically. [LAW:single-enforcer]
  *
- * Go format-string support: the full reference-time token set including
- * fractional seconds, all timezone forms, and both 12h and 24h clocks.
+ * Go format-string support: reference-time tokens including fractional
+ * seconds at 3, 6 and 9 digits, zone offsets, and both 12h and 24h clocks.
  */
 
 import type { FuncMap } from "../../evaluator/evaluator.js";
@@ -15,7 +15,6 @@ import { dateFunctions, type SprigDateSources, systemDates } from "./_calendar.j
 import type { Clock } from "./_clock.js";
 import { duration } from "./duration.js";
 import { durationRound } from "./durationRound.js";
-import { now } from "./now.js";
 import { toDate } from "./toDate.js";
 
 /**
@@ -34,7 +33,7 @@ export function sprigDatetimeIn(sources: SprigDateSources): FuncMap {
   const dates = dateFunctions(sources);
   return {
     now: {
-      fn: () => now(sources.clock),
+      fn: dates.now,
       argTypes: [],
       arity: { kind: "exact" },
     },

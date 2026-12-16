@@ -4,7 +4,9 @@ import { resolveDate } from "./_resolve.js";
 import { getZoneParts, localTz, type ZoneParts } from "./_zone.js";
 import { ago } from "./ago.js";
 import { dateModify } from "./dateModify.js";
+import { now } from "./now.js";
 
+// [LAW:types-are-the-program] Supplying a calendar requires all four sources.
 /** All external inputs to Sprig date functions. Read at call time. */
 export interface SprigDateSources {
   readonly clock: Clock;
@@ -31,16 +33,21 @@ const HTML_DATE = "2006-01-02";
 // [LAW:single-enforcer] Every implicit date goes through the same resolver.
 // The four formatting functions differ only in who supplies layout and zone.
 export function dateFunctions(sources: SprigDateSources) {
-  const resolve = (t: unknown) => resolveDate(t, sources.parseString);
+  // [LAW:composability] A class implementing the host may read its own session state.
+  const parse = (text: string) => sources.parseString(text);
+  const notify = (from: number, until: number) => sources.onAgoValidity?.(from, until);
+  const resolve = (t: unknown) => resolveDate(t, parse);
+  const clock = () => resolve(sources.clock());
   const dateInZone = (layout: string, t: unknown, zone: string) =>
     formatGoLayout(layout, sources.parts(resolve(t), zone));
   return {
+    now: () => now(clock),
     dateInZone,
     date: (layout: string, t: unknown) => dateInZone(layout, t, sources.timeZone()),
     htmlDate: (t: unknown) => dateInZone(HTML_DATE, t, sources.timeZone()),
     htmlDateInZone: (t: unknown, zone: string) => dateInZone(HTML_DATE, t, zone),
-    dateModify: (duration: string, t: unknown) => dateModify(duration, resolve(t)),
+    dateModify: (duration: string, t: unknown) => resolve(dateModify(duration, resolve(t))),
     unixEpoch: (t: unknown) => String(Math.floor(resolve(t).getTime() / 1000)),
-    ago: (t: unknown) => ago(resolve(t), sources.clock, sources.onAgoValidity),
+    ago: (t: unknown) => ago(resolve(t), clock, notify),
   };
 }

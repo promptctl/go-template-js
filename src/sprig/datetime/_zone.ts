@@ -15,7 +15,6 @@ export interface ZoneParts {
   day: number; // 1–31
   weekday: number; // 0 = Sun, 1 = Mon, …, 6 = Sat
   hour: number; // 0–23
-  hour12: number; // 1–12 (Go's `3` token)
   minute: number;
   second: number;
   ms: number; // milliseconds 0–999 (from UTC epoch)
@@ -132,7 +131,6 @@ export function getZoneParts(date: Date, zone: string): ZoneParts {
     day,
     weekday,
     hour,
-    hour12: hour % 12 || 12,
     minute,
     second,
     ms,
