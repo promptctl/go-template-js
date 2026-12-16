@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { dateInZone } from "./dateInZone.js";
+import { dateFunctions, systemDates } from "./_calendar.js";
 import { toDate } from "./toDate.js";
+
+const { dateInZone } = dateFunctions(systemDates);
 
 describe("sprig.toDate", () => {
   it("parses RFC3339 UTC", () => {

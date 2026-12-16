@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { htmlDateInZone } from "./htmlDateInZone.js";
+import { dateFunctions, systemDates } from "./_calendar.js";
 
 // htmlDate uses local tz so we test via htmlDateInZone which is its basis.
+const { htmlDateInZone } = dateFunctions(systemDates);
+
 describe("sprig.htmlDateInZone", () => {
   it("formats YYYY-MM-DD in UTC", () => {
     const d = new Date("2024-03-15T12:00:00Z");

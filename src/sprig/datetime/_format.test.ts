@@ -9,7 +9,6 @@ const REF: ZoneParts = {
   day: 2,
   weekday: 1, // Monday
   hour: 15,
-  hour12: 3,
   minute: 4,
   second: 5,
   ms: 0,
@@ -51,17 +50,17 @@ describe("formatGoLayout", () => {
   it("Kitchen (12h)", () => expect(formatGoLayout("3:04PM", REF)).toBe("3:04PM"));
 
   it("AM hour", () => {
-    const am: ZoneParts = { ...REF, hour: 9, hour12: 9 };
+    const am: ZoneParts = { ...REF, hour: 9 };
     expect(formatGoLayout("3:04PM", am)).toBe("9:04AM");
   });
 
   it("zero-padded 12h", () => {
-    const t: ZoneParts = { ...REF, hour: 3, hour12: 3 };
+    const t: ZoneParts = { ...REF, hour: 3 };
     expect(formatGoLayout("03:04PM", t)).toBe("03:04AM");
   });
 
   it("midnight 12h", () => {
-    const t: ZoneParts = { ...REF, hour: 0, hour12: 12 };
+    const t: ZoneParts = { ...REF, hour: 0 };
     expect(formatGoLayout("3:04pm", t)).toBe("12:04am");
   });
 

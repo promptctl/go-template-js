@@ -295,6 +295,26 @@ Imported from `@promptctl/go-template-js` as category-scoped `FuncMap` factories
 
 **`sprigDatetime(clock?)`:** All date/time functions accept Go's reference-time format strings (`Mon Jan 2 15:04:05 MST 2006`). Pass `clock: () => Date` to freeze "now" for deterministic templates. The `date` and `dateInZone` functions accept `Date`, number (Unix seconds), or string as the time value. Go template integer literals hit sprig's type-switch default branch (returning `"0s"` from `duration`) — prefer string literals or scope-injected values for portable templates.
 
+For a recorded session or a host with its own timezone data, use `sprigDatetimeIn(sources)`. Both factories provide the same template functions and argument checks.
+
+```ts
+import { sprigDatetimeIn, type SprigDateSources } from "@promptctl/go-template-js";
+
+function replayDates(session: SprigDateSources, wakeAt: (epochMs: number) => void) {
+  return sprigDatetimeIn({
+    clock: () => session.clock(),
+    timeZone: () => session.timeZone(),
+    parts: (date, zone) => session.parts(date, zone),
+    parseString: (text) => session.parseString(text),
+    onAgoValidity: (_from, until) => wakeAt(until),
+  });
+}
+```
+
+Supply `clock()`, `timeZone()`, `parts(date, zone)` and `parseString(text)`. The host chooses how to handle unknown zones and implicit date strings. Returning an invalid date from the parser raises a template error. Explicit `toDate` layouts still use the Go layout parser. Each `ago` reports its own interval `[from, until)` in epoch milliseconds. A host scheduling a whole template can take the earliest deadline.
+
+Use `formatGoLayout(layout, parts, onToken?)` to format a `SprigZoneParts` value directly. The optional callback sees each matched reference token in scan order, including repeated tokens and fractions that print nothing. The formatter uses the same layout subset as Sprig date functions, including dot fractions of 3, 6 or 9 digits.
+
 ## Composing funcs from multiple sources
 
 The `funcs` registry merges from any number of sources, with later entries overriding earlier on name collision:
@@ -427,6 +447,7 @@ The package exports exactly the following from `"@promptctl/go-template-js"` —
 - Sub-templates: `include`.
 - Errors: `TemplateError`, `ParseError`, `EvalError`, `FuncNotFoundError`, `ArgCountError`, `ArgCount`, `TypeMismatchError`, `MissingFieldError`, `FailError`, `ErrorKind`.
 - Sprig categories: `sprigDefaults`, `sprigStrings`, `sprigMath`, `sprigLists`, `sprigDicts`, `sprigRegex`, `sprigTypes`, `sprigConversions`, `sprigSemver`, `sprigFlow`, `sprigRandom`, `sprigHash`, `sprigDatetime`.
+- Host-driven dates use `sprigDatetimeIn`, `SprigDateSources`, `SprigZoneParts` and `formatGoLayout`.
 
 Reaching into `dist/` subpaths or `src/` deep imports is unsupported.
 
