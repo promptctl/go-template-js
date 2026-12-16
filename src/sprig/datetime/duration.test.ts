@@ -16,5 +16,9 @@ describe("sprig.duration", () => {
   it("keeps whole seconds exact beyond nanosecond precision", () =>
     expect(duration("9000000001")).toBe("2500000h0m1s"));
   it("retains fractional numeric seconds", () => expect(duration(1.25)).toBe("1.25s"));
+  it("keeps fractions on large inputs", () =>
+    expect(duration(5000000001.25)).toBe("1388888h53m21.25s"));
+  it("carries a rounded nanosecond into the next minute", () =>
+    expect(duration(59.9999999999)).toBe("1m0s"));
   it("invalid string → '0s'", () => expect(duration("bad")).toBe("0s"));
 });
